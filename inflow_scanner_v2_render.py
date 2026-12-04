@@ -487,8 +487,13 @@ def run_backtest_job(days, top, min_score):
 
         try:
             import backtest_v3 as bt
-        except ImportError:
-            send_telegram("❌ Не найден файл backtest_v3.py. Загрузите его в репозиторий GitHub рядом со сканером и дождитесь деплоя.")
+        except ImportError as e:
+            files = ", ".join(sorted(f for f in os.listdir(".") if f.endswith(".py")))
+            send_telegram(
+                f"❌ Не удалось подключить backtest_v3.\nПричина Python: {e}\n"
+                f"Python-файлы рядом со сканером: {files}\n"
+                f"Нужен файл backtest_v3.py (точно такое имя, маленькими буквами) в корне репозитория."
+            )
             return
         bt.CACHE_DIR = "/tmp/inflow_cache"
         send_telegram(
