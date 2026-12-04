@@ -381,7 +381,8 @@ def scanner_loop():
         f"✅ inflow_scanner_v3 запущен\nБиржа: {EXCHANGE} | Пар: до {TOP_N} | Мин. балл: {MIN_SCORE}\n"
         f"Таймфреймы: тренд 1ч, вход 15м. Сигналы будут приходить сюда.\n"
         f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
-        f"OI {'ВКЛ' if USE_OI else 'выкл'} (контекст показывается всегда)"
+        f"OI {'ВКЛ' if USE_OI else 'выкл'} (контекст показывается всегда)\n"
+        f"Команды: /backtest, /status, /help"
     )
 
     while True:
@@ -433,6 +434,177 @@ def scanner_loop():
         time.sleep(seconds_to_next_close())
 
 
+# ----------------------------- команды Telegram (/backtest, /status, /help) -----------------------------
+BT_LOCK = threading.Lock()
+HELP_TEXT = (
+    "Команды:\n"
+    "/backtest - бэктест (90 дней, топ-20 пар, мин. балл из MIN_SCORE)\n"
+    "/backtest 180 30 4 - дни, число пар, мин. балл (дни до 180, пар до 30)\n"
+    "/status - состояние сканера\n"
+    "/help - эта справка"
+)
+
+
+def format_backtest(table, days, top, min_score, rr):
+    lines = [
+        f"📊 Бэктест: {days} дн., топ-{top} пар, мин. балл {min_score}, цель {rr:g}R",
+        "IS = обучающая часть, OOS = проверочная. Решает OOS.",
+        "",
+    ]
+    base_oos = None
+    for label in table["вариант"].unique():
+        sub = table[table["вариант"] == label]
+        lines.append(label)
+        for _, r in sub.iterrows():
+            lines.append(
+                f"  {r['часть']}: сделок {int(r['сделок'])}, WR {r['winrate%']}%, "
+                f"ср.R {r['средн.R']:+.3f}±{r['±SE']:.3f}, PF {r['PF']}, "
+                f"ΣR {r['сумма R']:+.1f}, DD {r['макс.просадка R']}"
+            )
+        oos = sub[sub["часть"] == "OOS"].iloc[0]
+        if base_oos is None:
+            base_oos = oos
+        elif int(oos["сделок"]) > 0 and int(base_oos["сделок"]) > 0:
+            diff = oos["средн.R"] - base_oos["средн.R"]
+            noise = 2 * max(oos["±SE"], base_oos["±SE"])
+            verdict = "в пределах шума" if abs(diff) < noise else ("лучше базы" if diff > 0 else "хуже базы")
+            lines.append(f"  → OOS vs база: {diff:+.3f}R ({verdict}); сделок {int(oos['сделок'])} против {int(base_oos['сделок'])}")
+        lines.append("")
+    lines += list(table.attrs.get("notes", []))
+    lines.append(
+        "\nФильтр стоит включать (Render → Environment → USE_REGIME / USE_FUNDING / USE_OI = 1) только если "
+        "он улучшает OOS вне шума и оставляет достаточно сделок. Это не гарантия прибыли."
+    )
+    return "\n".join(lines)
+
+
+def run_backtest_job(days, top, min_score):
+    if not BT_LOCK.acquire(blocking=False):
+        send_telegram("⏳ Бэктест уже выполняется, дождитесь результата.")
+        return
+    try:
+        import argparse
+
+        try:
+            import backtest_v3 as bt
+        except ImportError:
+            send_telegram("❌ Не найден файл backtest_v3.py. Загрузите его в репозиторий GitHub рядом со сканером и дождитесь деплоя.")
+            return
+        bt.CACHE_DIR = "/tmp/inflow_cache"
+        send_telegram(
+            f"⏳ Бэктест запущен: {days} дн., топ-{top} пар, мин. балл {min_score}. "
+            f"Обычно 5-15 минут, пришлю результат сюда."
+        )
+        ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+        symbols = get_universe(ex, top, MIN_VOLUME)
+        if not symbols:
+            raise RuntimeError("биржа не отдала список пар")
+        btc1h = bt.fetch_ohlcv_history(ex, BTC_SYMBOL, "1h", days, True)
+        data = {}
+        for n, s in enumerate(symbols, 1):
+            try:
+                data[s] = (
+                    bt.fetch_ohlcv_history(ex, s, "15m", days, True),
+                    bt.fetch_ohlcv_history(ex, s, "1h", days, True),
+                    bt.fetch_funding_history(ex, s, days, True),
+                    bt.fetch_oi_history(ex, s, days, True),
+                )
+            except Exception as e:
+                log(f"бэктест: {s} не загружен: {str(e)[:100]}")
+            if n % 10 == 0 and n < len(symbols):
+                send_telegram(f"Загружено {n}/{len(symbols)} пар...")
+        a = argparse.Namespace(
+            days=days, min_score=min_score, rr=2.0, max_bars=96,
+            fee=0.00055, slip=0.0002, fund_thr=FUND_THR, top=top,
+        )
+        table = bt.run_backtest(data, btc1h, a)
+        if table is None or table.empty:
+            send_telegram("Бэктест не дал результатов (мало данных). Попробуйте больше дней или пар.")
+        else:
+            send_telegram(format_backtest(table, days, top, min_score, a.rr))
+    except Exception as e:
+        log("Ошибка бэктеста:", e)
+        traceback.print_exc()
+        send_telegram(f"❌ Ошибка бэктеста: {str(e)[:300]}")
+    finally:
+        BT_LOCK.release()
+
+
+def handle_command(text):
+    parts = text.strip().split()
+    if not parts:
+        return
+    cmd = parts[0].split("@")[0].lower()
+    args = parts[1:]
+    if cmd in ("/start", "/help"):
+        send_telegram(HELP_TEXT)
+    elif cmd == "/status":
+        up = int((time.time() - STATE["started"]) / 60)
+        send_telegram(
+            f"Сканер работает {up} мин. Сканов: {STATE['scans']}, сигналов отправлено: {STATE['signals_sent']}, "
+            f"пар: {STATE['pairs']}. Последний скан: {STATE['last_scan']}. Мин. балл: {MIN_SCORE}. "
+            f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
+            f"OI {'ВКЛ' if USE_OI else 'выкл'}."
+        )
+    elif cmd == "/backtest":
+        try:
+            nums = [int(x) for x in args]
+        except ValueError:
+            send_telegram("Числа нужны так: /backtest 90 20 4 (дни, пар, мин. балл)")
+            return
+        days = min(max(nums[0], 30), 180) if len(nums) > 0 else 90
+        top = min(max(nums[1], 5), 30) if len(nums) > 1 else 20
+        min_score = min(max(nums[2], 1), 5) if len(nums) > 2 else MIN_SCORE
+        threading.Thread(target=run_backtest_job, args=(days, top, min_score), daemon=True).start()
+    else:
+        send_telegram("Не знаю такую команду.\n" + HELP_TEXT)
+
+
+def telegram_commands_loop():
+    if not TG_TOKEN or not TG_CHAT:
+        return
+    base = f"https://api.telegram.org/bot{TG_TOKEN}"
+    try:
+        requests.post(
+            f"{base}/setMyCommands",
+            json={"commands": [
+                {"command": "backtest", "description": "Запустить бэктест"},
+                {"command": "status", "description": "Состояние сканера"},
+                {"command": "help", "description": "Справка"},
+            ]},
+            timeout=15,
+        )
+    except Exception as e:
+        log("setMyCommands:", e)
+    offset = None
+    try:  # пропускаем старые сообщения, чтобы не запустить давно отправленные команды
+        r = requests.get(f"{base}/getUpdates", params={"offset": -1}, timeout=15).json()
+        if r.get("result"):
+            offset = r["result"][-1]["update_id"] + 1
+    except Exception as e:
+        log("getUpdates init:", e)
+    while True:
+        try:
+            params = {"timeout": 30}
+            if offset is not None:
+                params["offset"] = offset
+            resp = requests.get(f"{base}/getUpdates", params=params, timeout=45)
+            if resp.status_code == 409:
+                log("getUpdates 409: этот токен уже опрашивает другая копия бота")
+                time.sleep(30)
+                continue
+            for upd in resp.json().get("result", []):
+                offset = upd["update_id"] + 1
+                msg = upd.get("message") or {}
+                if str(msg.get("chat", {}).get("id")) != TG_CHAT:
+                    continue  # команды принимаем только от владельца
+                if msg.get("text"):
+                    handle_command(msg["text"])
+        except Exception as e:
+            log("Ошибка опроса Telegram:", str(e)[:120])
+            time.sleep(5)
+
+
 # ----------------------------- HTTP (для Render Web Service) -----------------------------
 class Health(BaseHTTPRequestHandler):
     def _reply(self, head_only=False):
@@ -469,4 +641,5 @@ if __name__ == "__main__":
     if not TG_TOKEN or not TG_CHAT:
         log("ВНИМАНИЕ: не заданы TG_TOKEN и/или TG_CHAT, уведомления в Telegram не будут отправляться")
     threading.Thread(target=scanner_loop, daemon=True).start()
+    threading.Thread(target=telegram_commands_loop, daemon=True).start()
     start_http()  # держит процесс живым и отвечает на проверки Render / пингеры
