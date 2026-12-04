@@ -1,5 +1,5 @@
 """
-inflow_scanner_v2_render.py
+inflow_scanner_v3_render.py
 Сканер крипто-фьючерсов (Bybit USDT-перпетуалы): тренд на 1ч + вход на 15м.
 Отправляет сигналы в Telegram. Рассчитан на запуск на Render (и локально).
 
@@ -13,7 +13,14 @@ inflow_scanner_v2_render.py
   RISK_PCT         риск на сделку, % депозита           (по умолчанию 1)
   BALANCE          депозит в USDT для расчёта объёма    (по умолчанию 1000)
   HEARTBEAT_HOURS  как часто слать "я жив", часы (0=выкл) (по умолчанию 6)
+  USE_REGIME       1 = блокировать откат/пробой, когда рынок во флэте   (по умолчанию 0)
+  USE_FUNDING      1 = блокировать лонг при высоком +фандинге, шорт при низком (по умолчанию 0)
+  USE_OI           1 = пробои только при росте открытого интереса за 4ч (по умолчанию 0)
+  FUND_THR         порог фандинга, доля (0.0004 = 0.04%)                (по умолчанию 0.0004)
   PORT             Render задаёт сам
+
+Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
+включайте только если backtest_v3.py показал улучшение на OOS.
 
 Это инструмент поиска идей, а не гарантия прибыли и не инвестсовет.
 """
@@ -41,6 +48,12 @@ BALANCE = float(os.getenv("BALANCE", "1000"))
 HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "6"))
 PORT = int(os.getenv("PORT", "10000"))
 BTC_SYMBOL = "BTC/USDT:USDT"
+USE_REGIME = os.getenv("USE_REGIME", "0").strip() == "1"
+USE_FUNDING = os.getenv("USE_FUNDING", "0").strip() == "1"
+USE_OI = os.getenv("USE_OI", "0").strip() == "1"
+FUND_THR = float(os.getenv("FUND_THR", "0.0004"))
+TREND_SETUPS = ("Откат к EMA20", "Пробой диапазона")  # трендовые сетапы: блокируются во флэте
+OI_SETUPS = ("Пробой диапазона", "Пробой после сжатия")  # пробои: нужен рост OI
 
 STATE = {
     "started": time.time(),
@@ -129,6 +142,9 @@ def add_indicators(df):
     df["squeeze"] = df["bb_w"] < df["bb_w"].rolling(100).quantile(0.2)
     df["hh20"] = df["high"].rolling(20).max().shift(1)
     df["ll20"] = df["low"].rolling(20).min().shift(1)
+    # коэффициент эффективности Кауфмана: 1 = чистый тренд, 0 = шум/флэт
+    path = df["close"].diff().abs().rolling(20).sum()
+    df["er"] = (df["close"] - df["close"].shift(20)).abs() / path.replace(0, np.nan)
     return df
 
 
@@ -153,6 +169,53 @@ def get_universe(ex, top_n, min_volume):
             rows.append((sym, vol))
     rows.sort(key=lambda x: x[1], reverse=True)
     return [s for s, _ in rows[:top_n]]
+
+
+def regime_now(df1h):
+    """1 = рынок трендовый (ADX > 20 и ER > 0.30 на 1ч), 0 = флэт/шум."""
+    r = df1h.iloc[-1]
+    return int(r.adx > 20 and r.er > 0.30)
+
+
+def get_funding(ex, symbol):
+    """Текущая ставка фандинга (доля за период) или None, если недоступна."""
+    try:
+        v = ex.fetch_funding_rate(symbol).get("fundingRate")
+        return float(v) if v is not None else None
+    except Exception as e:
+        log(f"фандинг {symbol} недоступен: {str(e)[:80]}")
+        return None
+
+
+def get_oi_change(ex, symbol, hours=4):
+    """Изменение открытого интереса за N часов (доля) или None."""
+    try:
+        rows = ex.fetch_open_interest_history(symbol, "1h", limit=hours + 2)
+        vals = []
+        for x in rows:
+            v = x.get("openInterestValue") or x.get("openInterestAmount")
+            if v is not None:
+                vals.append(float(v))
+        if len(vals) < hours + 1 or vals[-1 - hours] == 0:
+            return None
+        return vals[-1] / vals[-1 - hours] - 1
+    except Exception as e:
+        log(f"OI {symbol} недоступен: {str(e)[:80]}")
+        return None
+
+
+def passes_filters(strategy, side, regime, funding, oi_chg, use_regime, use_funding, use_oi, fund_thr=FUND_THR):
+    """side: +1 лонг, -1 шорт. Если данных нет (None), фильтр пропускает сигнал."""
+    if use_regime and strategy in TREND_SETUPS and regime == 0:
+        return False
+    if use_funding and funding is not None:
+        if side == 1 and funding > fund_thr:
+            return False
+        if side == -1 and funding < -fund_thr:
+            return False
+    if use_oi and oi_chg is not None and strategy in OI_SETUPS and oi_chg <= 0:
+        return False
+    return True
 
 
 def htf_trend(df):
@@ -210,11 +273,15 @@ def check_signals(df15, trend1h, btc_trend, side):
     return out
 
 
-def build_signal(symbol, side, name, score, why, r):
+def build_signal(symbol, side, name, score, why, r, reg):
     entry = r.close
     stop_dist = 1.5 * r.atr
     return {
         "symbol": symbol,
+        "dir": side,
+        "regime": reg,
+        "funding": None,
+        "oi_chg": None,
         "side": "LONG" if side == 1 else "SHORT",
         "strategy": name,
         "score": score,
@@ -228,12 +295,36 @@ def build_signal(symbol, side, name, score, why, r):
     }
 
 
+def info_line(s):
+    parts = ["режим 1ч: " + ("тренд" if s["regime"] else "флэт")]
+    if s.get("funding") is not None:
+        parts.append(f"фандинг {s['funding'] * 100:+.3f}%")
+    if s.get("oi_chg") is not None:
+        parts.append(f"OI 4ч {s['oi_chg'] * 100:+.1f}%")
+    return "Контекст: " + " | ".join(parts)
+
+
+def enrich_and_filter(ex, found):
+    """Для найденных сигналов (их мало) подгружаем фандинг и OI, применяем включённые фильтры."""
+    out, blocked = [], 0
+    for s in found:
+        s["funding"] = get_funding(ex, s["symbol"])
+        s["oi_chg"] = get_oi_change(ex, s["symbol"])
+        if passes_filters(s["strategy"], s["dir"], s["regime"], s["funding"], s["oi_chg"], USE_REGIME, USE_FUNDING, USE_OI):
+            out.append(s)
+        else:
+            blocked += 1
+            log(f"Сигнал {s['symbol']} {s['side']} ({s['strategy']}) отфильтрован")
+    return out
+
+
 def fmt(sig):
     base = sig["symbol"].split("/")[0]
     return (
         f"{'🟢' if sig['side'] == 'LONG' else '🔴'} {base}USDT  {sig['side']}  | балл {sig['score']}/5\n"
         f"Стратегия: {sig['strategy']}\n"
         f"Причины: {sig['why']}\n"
+        f"{info_line(sig)}\n"
         f"Вход ~ {sig['entry']:.6g}\n"
         f"Стоп: {sig['stop']:.6g}\n"
         f"Цели: {sig['tp1']:.6g} (2R) | {sig['tp2']:.6g} (3R)\n"
@@ -260,6 +351,7 @@ def scan_once(ex, symbols, seen):
             STATE["last_error"] = f"{sym}: {str(e)[:200]}"
             continue
         t1h = htf_trend(df1h)
+        reg = regime_now(df1h)
         r = df15.iloc[-1]
         for side in (1, -1):
             for name, score, why in check_signals(df15, t1h, btc_trend, side):
@@ -269,8 +361,9 @@ def scan_once(ex, symbols, seen):
                 if key in seen:
                     continue
                 seen.add(key)
-                found.append(build_signal(sym, side, name, score, why, r))
+                found.append(build_signal(sym, side, name, score, why, r, reg))
     found.sort(key=lambda s: s["score"], reverse=True)
+    found = enrich_and_filter(ex, found)
     return found, errors
 
 
@@ -285,8 +378,10 @@ def scanner_loop():
     last_heartbeat = time.time()
     last_alert = 0
     send_telegram(
-        f"✅ inflow_scanner_v2 запущен\nБиржа: {EXCHANGE} | Пар: до {TOP_N} | Мин. балл: {MIN_SCORE}\n"
-        f"Таймфреймы: тренд 1ч, вход 15м. Сигналы будут приходить сюда."
+        f"✅ inflow_scanner_v3 запущен\nБиржа: {EXCHANGE} | Пар: до {TOP_N} | Мин. балл: {MIN_SCORE}\n"
+        f"Таймфреймы: тренд 1ч, вход 15м. Сигналы будут приходить сюда.\n"
+        f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
+        f"OI {'ВКЛ' if USE_OI else 'выкл'} (контекст показывается всегда)"
     )
 
     while True:
@@ -343,7 +438,7 @@ class Health(BaseHTTPRequestHandler):
     def _reply(self, head_only=False):
         up = int((time.time() - STATE["started"]) / 60)
         body = (
-            f"inflow_scanner_v2 OK\nuptime_min={up}\nscans={STATE['scans']}\n"
+            f"inflow_scanner_v3 OK\nuptime_min={up}\nscans={STATE['scans']}\n"
             f"signals_sent={STATE['signals_sent']}\npairs={STATE['pairs']}\n"
             f"last_scan={STATE['last_scan']}\nlast_error={STATE['last_error']}\n"
         ).encode()
