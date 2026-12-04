@@ -1,0 +1,377 @@
+"""
+inflow_scanner_v2_render.py
+Сканер крипто-фьючерсов (Bybit USDT-перпетуалы): тренд на 1ч + вход на 15м.
+Отправляет сигналы в Telegram. Рассчитан на запуск на Render (и локально).
+
+Настройки берутся из переменных окружения (Environment на Render):
+  TG_TOKEN         токен бота от @BotFather            (обязательно)
+  TG_CHAT          ваш chat_id                          (обязательно)
+  EXCHANGE         по умолчанию bybit
+  TOP_N            сколько ликвидных пар сканировать    (по умолчанию 40)
+  MIN_VOLUME       мин. суточный объём в USDT           (по умолчанию 50000000)
+  MIN_SCORE        мин. балл сигнала 1-5                (по умолчанию 4)
+  RISK_PCT         риск на сделку, % депозита           (по умолчанию 1)
+  BALANCE          депозит в USDT для расчёта объёма    (по умолчанию 1000)
+  HEARTBEAT_HOURS  как часто слать "я жив", часы (0=выкл) (по умолчанию 6)
+  PORT             Render задаёт сам
+
+Это инструмент поиска идей, а не гарантия прибыли и не инвестсовет.
+"""
+import os
+import threading
+import time
+import traceback
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import ccxt
+import numpy as np
+import pandas as pd
+import requests
+
+# ----------------------------- настройки -----------------------------
+TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
+TG_CHAT = os.getenv("TG_CHAT", "").strip()
+EXCHANGE = os.getenv("EXCHANGE", "bybit").strip()
+TOP_N = int(os.getenv("TOP_N", "40"))
+MIN_VOLUME = float(os.getenv("MIN_VOLUME", "50000000"))
+MIN_SCORE = int(os.getenv("MIN_SCORE", "4"))
+RISK_PCT = float(os.getenv("RISK_PCT", "1"))
+BALANCE = float(os.getenv("BALANCE", "1000"))
+HEARTBEAT_HOURS = float(os.getenv("HEARTBEAT_HOURS", "6"))
+PORT = int(os.getenv("PORT", "10000"))
+BTC_SYMBOL = "BTC/USDT:USDT"
+
+STATE = {
+    "started": time.time(),
+    "last_scan": None,
+    "scans": 0,
+    "signals_sent": 0,
+    "pairs": 0,
+    "last_error": "",
+}
+
+
+def log(*a):
+    print(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"), *a, flush=True)
+
+
+# ----------------------------- Telegram -----------------------------
+def send_telegram(text):
+    if not TG_TOKEN or not TG_CHAT:
+        log("TG_TOKEN/TG_CHAT не заданы, сообщение не отправлено:\n" + text)
+        return False
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                data={"chat_id": TG_CHAT, "text": text[:4000]},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                return True
+            log("Telegram ответ:", r.status_code, r.text[:200])
+        except Exception as e:
+            log("Telegram ошибка:", e)
+        time.sleep(2 * (attempt + 1))
+    return False
+
+
+# ----------------------------- индикаторы -----------------------------
+def ema(s, n):
+    return s.ewm(span=n, adjust=False).mean()
+
+
+def rsi(s, n=14):
+    d = s.diff()
+    up = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+
+
+def true_range(df):
+    pc = df["close"].shift()
+    return pd.concat(
+        [df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1
+    ).max(axis=1)
+
+
+def atr(df, n=14):
+    return true_range(df).ewm(alpha=1 / n, adjust=False).mean()
+
+
+def adx(df, n=14):
+    up = df["high"].diff()
+    dn = -df["low"].diff()
+    plus = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
+    minus = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
+    tr = true_range(df).ewm(alpha=1 / n, adjust=False).mean()
+    pdi = 100 * plus.ewm(alpha=1 / n, adjust=False).mean() / tr
+    mdi = 100 * minus.ewm(alpha=1 / n, adjust=False).mean() / tr
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def add_indicators(df):
+    df = df.copy()
+    df["ema20"] = ema(df["close"], 20)
+    df["ema50"] = ema(df["close"], 50)
+    df["ema200"] = ema(df["close"], 200)
+    df["rsi"] = rsi(df["close"])
+    df["atr"] = atr(df)
+    df["adx"] = adx(df)
+    df["vol_ma"] = df["volume"].rolling(20).mean()
+    ma = df["close"].rolling(20).mean()
+    sd = df["close"].rolling(20).std()
+    df["bb_up"] = ma + 2 * sd
+    df["bb_lo"] = ma - 2 * sd
+    df["bb_w"] = (df["bb_up"] - df["bb_lo"]) / ma
+    df["squeeze"] = df["bb_w"] < df["bb_w"].rolling(100).quantile(0.2)
+    df["hh20"] = df["high"].rolling(20).max().shift(1)
+    df["ll20"] = df["low"].rolling(20).min().shift(1)
+    return df
+
+
+# ----------------------------- данные -----------------------------
+def fetch_df(ex, symbol, tf, limit=300):
+    raw = ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
+    df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
+    df = df.iloc[:-1]  # убираем незакрытую свечу (нет look-ahead)
+    return add_indicators(df).dropna().reset_index(drop=True)
+
+
+def get_universe(ex, top_n, min_volume):
+    ex.load_markets()
+    tickers = ex.fetch_tickers()
+    rows = []
+    for sym, t in tickers.items():
+        m = ex.markets.get(sym)
+        if not m or not m.get("swap") or m.get("quote") != "USDT" or not m.get("active", True):
+            continue
+        vol = t.get("quoteVolume") or 0
+        if vol >= min_volume:
+            rows.append((sym, vol))
+    rows.sort(key=lambda x: x[1], reverse=True)
+    return [s for s, _ in rows[:top_n]]
+
+
+def htf_trend(df):
+    """+1 лонг-тренд, -1 шорт-тренд, 0 нет тренда (по закрытой 1ч свече)."""
+    r = df.iloc[-1]
+    if r.ema50 > r.ema200 and r.close > r.ema50 and r.adx > 20:
+        return 1
+    if r.ema50 < r.ema200 and r.close < r.ema50 and r.adx > 20:
+        return -1
+    return 0
+
+
+# ----------------------------- сигналы -----------------------------
+def check_signals(df15, trend1h, btc_trend, side):
+    r = df15.iloc[-1]
+    prev = df15.iloc[-4:-1]
+    out = []
+    vol_ratio = r.volume / r.vol_ma if r.vol_ma else 0
+
+    def bonus():
+        score, why = 0, []
+        if trend1h == side:
+            score += 1
+            why.append("тренд 1ч совпадает")
+        if vol_ratio >= 1.2:
+            score += 1
+            why.append(f"объём x{vol_ratio:.1f}")
+        if r.adx > 20:
+            score += 1
+            why.append(f"ADX {r.adx:.0f}")
+        if btc_trend != -side:
+            score += 1
+            why.append("BTC не против")
+        return score, why
+
+    if side == 1:
+        trend15 = r.ema20 > r.ema50
+        pullback = trend15 and r.low <= r.ema20 * 1.001 and r.close > r.ema20 and 40 <= r.rsi <= 60
+        breakout = r.close > r.hh20 and vol_ratio >= 1.5
+        sq_break = prev["squeeze"].any() and r.close > r.bb_up and vol_ratio >= 1.3
+    else:
+        trend15 = r.ema20 < r.ema50
+        pullback = trend15 and r.high >= r.ema20 * 0.999 and r.close < r.ema20 and 40 <= r.rsi <= 60
+        breakout = r.close < r.ll20 and vol_ratio >= 1.5
+        sq_break = prev["squeeze"].any() and r.close < r.bb_lo and vol_ratio >= 1.3
+
+    for name, cond in (
+        ("Откат к EMA20", pullback),
+        ("Пробой диапазона", breakout),
+        ("Пробой после сжатия", sq_break),
+    ):
+        if cond:
+            b, why = bonus()
+            out.append((name, 1 + b, why))
+    return out
+
+
+def build_signal(symbol, side, name, score, why, r):
+    entry = r.close
+    stop_dist = 1.5 * r.atr
+    return {
+        "symbol": symbol,
+        "side": "LONG" if side == 1 else "SHORT",
+        "strategy": name,
+        "score": score,
+        "why": ", ".join(why),
+        "entry": entry,
+        "stop": entry - side * stop_dist,
+        "tp1": entry + side * 2 * stop_dist,
+        "tp2": entry + side * 3 * stop_dist,
+        "qty": (BALANCE * RISK_PCT / 100) / stop_dist,
+        "ts": int(r.ts),
+    }
+
+
+def fmt(sig):
+    base = sig["symbol"].split("/")[0]
+    return (
+        f"{'🟢' if sig['side'] == 'LONG' else '🔴'} {base}USDT  {sig['side']}  | балл {sig['score']}/5\n"
+        f"Стратегия: {sig['strategy']}\n"
+        f"Причины: {sig['why']}\n"
+        f"Вход ~ {sig['entry']:.6g}\n"
+        f"Стоп: {sig['stop']:.6g}\n"
+        f"Цели: {sig['tp1']:.6g} (2R) | {sig['tp2']:.6g} (3R)\n"
+        f"Объём при риске {RISK_PCT:g}% от {BALANCE:g} USDT: {sig['qty']:.6g} {base} (без плеча)\n"
+        f"⚠️ Идея для проверки, не гарантия. Ставьте стоп."
+    )
+
+
+# ----------------------------- сканирование -----------------------------
+def scan_once(ex, symbols, seen):
+    try:
+        btc_trend = htf_trend(fetch_df(ex, BTC_SYMBOL, "1h"))
+    except Exception as e:
+        log("BTC тренд недоступен:", e)
+        btc_trend = 0
+
+    found, errors = [], 0
+    for sym in symbols:
+        try:
+            df1h = fetch_df(ex, sym, "1h")
+            df15 = fetch_df(ex, sym, "15m")
+        except ccxt.BaseError as e:
+            errors += 1
+            STATE["last_error"] = f"{sym}: {str(e)[:200]}"
+            continue
+        t1h = htf_trend(df1h)
+        r = df15.iloc[-1]
+        for side in (1, -1):
+            for name, score, why in check_signals(df15, t1h, btc_trend, side):
+                if score < MIN_SCORE:
+                    continue
+                key = (sym, name, side, int(r.ts))
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(build_signal(sym, side, name, score, why, r))
+    found.sort(key=lambda s: s["score"], reverse=True)
+    return found, errors
+
+
+def seconds_to_next_close(period=900, delay=8):
+    return period - (time.time() % period) + delay
+
+
+def scanner_loop():
+    ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    symbols, universe_ts = [], 0
+    seen = set()
+    last_heartbeat = time.time()
+    last_alert = 0
+    send_telegram(
+        f"✅ inflow_scanner_v2 запущен\nБиржа: {EXCHANGE} | Пар: до {TOP_N} | Мин. балл: {MIN_SCORE}\n"
+        f"Таймфреймы: тренд 1ч, вход 15м. Сигналы будут приходить сюда."
+    )
+
+    while True:
+        try:
+            if not symbols or time.time() - universe_ts > 6 * 3600:
+                symbols = get_universe(ex, TOP_N, MIN_VOLUME)
+                universe_ts = time.time()
+                STATE["pairs"] = len(symbols)
+                log(f"Список пар обновлён: {len(symbols)}")
+                if not symbols:
+                    raise RuntimeError("Список пар пуст (биржа не отдала данные)")
+
+            signals, errors = scan_once(ex, symbols, seen)
+            STATE["scans"] += 1
+            STATE["last_scan"] = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
+            log(f"Скан #{STATE['scans']}: сигналов {len(signals)}, ошибок данных {errors}/{len(symbols)}")
+
+            for s in signals:
+                if send_telegram(fmt(s)):
+                    STATE["signals_sent"] += 1
+                time.sleep(0.5)
+
+            if errors > len(symbols) * 0.5 and time.time() - last_alert > 3600:
+                send_telegram(
+                    f"⚠️ Сканер не получает данные по {errors} из {len(symbols)} пар.\n"
+                    f"Последняя ошибка: {STATE['last_error']}\n"
+                    f"Если там 403/доступ запрещён, смените регион сервиса на Render (Frankfurt/Singapore)."
+                )
+                last_alert = time.time()
+
+            if HEARTBEAT_HOURS > 0 and time.time() - last_heartbeat > HEARTBEAT_HOURS * 3600:
+                send_telegram(
+                    f"💓 Сканер работает. Сканов: {STATE['scans']}, сигналов отправлено: {STATE['signals_sent']}, "
+                    f"пар: {STATE['pairs']}. Последний скан: {STATE['last_scan']}"
+                )
+                last_heartbeat = time.time()
+
+            if len(seen) > 5000:
+                seen.clear()
+        except Exception as e:
+            STATE["last_error"] = str(e)[:300]
+            log("Ошибка цикла:", e)
+            traceback.print_exc()
+            if time.time() - last_alert > 3600:
+                send_telegram(f"⚠️ Ошибка сканера: {str(e)[:300]}\nПробую снова на следующей свече.")
+                last_alert = time.time()
+            symbols = []  # заставим обновить список пар
+
+        time.sleep(seconds_to_next_close())
+
+
+# ----------------------------- HTTP (для Render Web Service) -----------------------------
+class Health(BaseHTTPRequestHandler):
+    def _reply(self, head_only=False):
+        up = int((time.time() - STATE["started"]) / 60)
+        body = (
+            f"inflow_scanner_v2 OK\nuptime_min={up}\nscans={STATE['scans']}\n"
+            f"signals_sent={STATE['signals_sent']}\npairs={STATE['pairs']}\n"
+            f"last_scan={STATE['last_scan']}\nlast_error={STATE['last_error']}\n"
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(body)
+
+    def do_GET(self):
+        self._reply()
+
+    def do_HEAD(self):
+        self._reply(head_only=True)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_http():
+    srv = HTTPServer(("0.0.0.0", PORT), Health)
+    log(f"HTTP сервер на порту {PORT}")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    if not TG_TOKEN or not TG_CHAT:
+        log("ВНИМАНИЕ: не заданы TG_TOKEN и/или TG_CHAT, уведомления в Telegram не будут отправляться")
+    threading.Thread(target=scanner_loop, daemon=True).start()
+    start_http()  # держит процесс живым и отвечает на проверки Render / пингеры
