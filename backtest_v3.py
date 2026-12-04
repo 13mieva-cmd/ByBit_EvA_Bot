@@ -16,7 +16,7 @@ backtest_v3.py - сравнение вариантов сканера на ОД�
 Запуск:
     python backtest_v3.py --top 20 --days 90
     python backtest_v3.py --top 30 --days 180 --min-score 4 --refresh
-Файлы должны лежать в одной папке с inflow_scanner_v3_render.py.
+Файлы должны лежать в одной папке со сканером (inflow_scanner_v3_render.py или inflow_scanner_v2_render.py).
 """
 import argparse
 import os
@@ -25,13 +25,22 @@ import ccxt
 import numpy as np
 import pandas as pd
 
-from inflow_scanner_v3_render import (
-    FUND_THR,
-    add_indicators,
-    check_signals,
-    get_universe,
-    passes_filters,
-)
+try:  # сканер может называться inflow_scanner_v3_render.py или inflow_scanner_v2_render.py
+    from inflow_scanner_v3_render import (
+        FUND_THR,
+        add_indicators,
+        check_signals,
+        get_universe,
+        passes_filters,
+    )
+except ImportError:
+    from inflow_scanner_v2_render import (
+        FUND_THR,
+        add_indicators,
+        check_signals,
+        get_universe,
+        passes_filters,
+    )
 
 MS = {"15m": 900_000, "1h": 3_600_000}
 WARM_BARS = 300
