@@ -19,6 +19,7 @@ backtest_v3.py - сравнение вариантов сканера на ОД�
 Файлы должны лежать в одной папке со сканером (inflow_scanner_v3_render.py или inflow_scanner_v2_render.py).
 """
 import argparse
+import copy
 import os
 
 import ccxt
@@ -185,7 +186,7 @@ def attach(df15, avail_ts, values):
 
 
 # ----------------------------- сигналы и сделки -----------------------------
-def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_score):
+def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_score, require_trend=True):
     """Список (i, side, strategy, score, regime, funding, oi_chg). Предфильтр использует только
     необходимые условия сетапов, поэтому результат равен полному перебору, но быстрее."""
     c, lo, hi = df15["close"].values, df15["low"].values, df15["high"].values
@@ -204,7 +205,7 @@ def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_sco
         bt = 0 if np.isnan(btc[i]) else int(btc[i])
         rg = 0 if np.isnan(regime[i]) else int(regime[i])
         for side in (1, -1):
-            for name, score, _ in check_signals(w, t1h, bt, side):
+            for name, score, _ in check_signals(w, t1h, bt, side, require_trend):
                 if score >= min_score:
                     out.append((i, side, name, score, rg, nz(funding[i]), nz(oi_chg[i])))
     return out
@@ -212,41 +213,55 @@ def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_sco
 
 def simulate(sym, df15, signals, flags, a):
     use_r, use_f, use_o = flags
+    stop_mult = getattr(a, "stop_mult", 1.5)
     o, h, l, c = (df15[k].values for k in ("open", "high", "low", "close"))
     atr_v, ts = df15["atr"].values, df15["ts"].values
     n = len(df15)
     busy, trades = {}, []
+    one_pos = getattr(a, "one_position", True)  # одна позиция на монету, как в сканере
     for i, side, name, score, rg, fund, oi in signals:
         if not passes_filters(name, side, rg, fund, oi, use_r, use_f, use_o, a.fund_thr):
             continue
-        if busy.get(name, -1) >= i:
+        key = "*" if one_pos else name
+        if busy.get(key, -1) >= i:
             continue
         j = i + 1
-        dist = 1.5 * atr_v[i]
+        dist = stop_mult * atr_v[i]
         if dist <= 0:
             continue
         entry = o[j] * (1 + side * a.slip)
         stop = entry - side * dist
         tp = entry + side * a.rr * dist
-        exit_px, exit_k = None, None
+        exit_px, exit_k, reason = None, None, "time"
+        mfe, mae = 0.0, 0.0  # максимальный ход в нашу сторону / против, в R
         for k in range(j, min(j + a.max_bars, n - 1) + 1):
-            stop_hit = l[k] <= stop if side == 1 else h[k] >= stop
-            tp_hit = h[k] >= tp if side == 1 else l[k] <= tp
-            if stop_hit:
-                exit_px, exit_k = stop * (1 - side * a.slip), k
+            if side == 1:
+                stop_hit, tp_hit = l[k] <= stop, h[k] >= tp
+                fav, adv = (h[k] - entry) / dist, (entry - l[k]) / dist
+            else:
+                stop_hit, tp_hit = h[k] >= stop, l[k] <= tp
+                fav, adv = (entry - l[k]) / dist, (h[k] - entry) / dist
+            if stop_hit:  # в свече со стопом выгодный ход не засчитываем (консервативно)
+                mae = max(mae, adv)
+                exit_px, exit_k, reason = stop * (1 - side * a.slip), k, "stop"
                 break
             if tp_hit:
-                exit_px, exit_k = tp, k
+                mfe = max(mfe, fav)
+                exit_px, exit_k, reason = tp, k, "tp"
                 break
+            mfe, mae = max(mfe, fav), max(mae, adv)
         if exit_px is None:
             exit_k = min(j + a.max_bars, n - 1)
             exit_px = c[exit_k]
         gross = side * (exit_px - entry) / dist
         cost = a.fee * (entry + exit_px) / dist
-        busy[name] = exit_k
+        busy[key] = exit_k
         trades.append(
-            {"symbol": sym, "strategy": name, "side": side, "entry_ts": int(ts[j]),
-             "exit_ts": int(ts[exit_k]), "r": gross - cost}
+            {"symbol": sym, "strategy": name, "side": side, "score": score,
+             "entry_ts": int(ts[j]), "exit_ts": int(ts[exit_k]),
+             "r": gross - cost, "gross": gross, "cost": cost,
+             "stop_pct": 100 * dist / entry, "reason": reason, "bars": exit_k - j + 1,
+             "mfe": mfe, "mae": mae, "hour": int((ts[j] // 3_600_000) % 24)}
         )
     return trades
 
@@ -273,12 +288,11 @@ def stats_row(label, part, r):
     }
 
 
-def run_backtest(data, btc1h_raw, a):
-    """data: {symbol: (df15_raw, df1h_raw, funding_df, oi_df)}."""
+def prepare_all(data, btc1h_raw, a, min_score):
+    """Признаки + сигналы. Возвращает (per_symbol, split_ts, notes)."""
     btc1h = prepare(btc1h_raw)
-    per_symbol, starts, ends = {}, [], []
+    per_symbol, starts, ends, notes = {}, [], [], []
     cov = {"funding": [0, 0], "oi": [0, 0]}
-    notes = []
     for sym, (r15, r1h, fdf, odf) in data.items():
         df15, df1h = prepare(r15), prepare(r1h)
         if len(df15) < 500:
@@ -295,7 +309,8 @@ def run_backtest(data, btc1h_raw, a):
             oi_chg = attach(df15, odf["ts"] + MS["1h"], (oi_s / oi_s.shift(4) - 1).values)
         else:
             oi_chg = np.full(len(df15), np.nan)
-        sigs = collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, a.min_score)
+        sigs = collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_score,
+                               getattr(a, "require_trend", True))
         for s in sigs:
             cov["funding"][0] += s[5] is not None
             cov["oi"][0] += s[6] is not None
@@ -307,16 +322,22 @@ def run_backtest(data, btc1h_raw, a):
         print(f"{sym}: сигналов {len(sigs)}")
     if not per_symbol:
         print("Нет данных.")
-        return pd.DataFrame()
-
+        return {}, None, notes
     for k, (have, tot) in cov.items():
         pct = 100 * have / tot if tot else 0
         note = "" if pct > 90 else "  <-- данных мало, вариант с этим фильтром почти совпадёт с базой"
         line = f"Покрытие данных '{k}' в сигналах: {pct:.0f}%{note}"
         print(line)
         notes.append(line)
-
     split_ts = min(starts) + 0.7 * (max(ends) - min(starts))
+    return per_symbol, split_ts, notes
+
+
+def run_backtest(data, btc1h_raw, a):
+    """data: {symbol: (df15_raw, df1h_raw, funding_df, oi_df)}."""
+    per_symbol, split_ts, notes = prepare_all(data, btc1h_raw, a, a.min_score)
+    if not per_symbol:
+        return pd.DataFrame()
     rows, all_trades = [], []
     for label, flags in VARIANTS.items():
         tr = []
@@ -340,6 +361,155 @@ def run_backtest(data, btc1h_raw, a):
     return table
 
 
+# ----------------------------- ДИАГНОСТИКА (этап 1) -----------------------------
+def _sim_all(per_symbol, a, score_filter):
+    out = []
+    for sym, (df15, sigs) in per_symbol.items():
+        out += simulate(sym, df15, [s for s in sigs if score_filter(s[3])], (False, False, False), a)
+    return pd.DataFrame(out)
+
+
+def _pf(r):
+    wins, losses = r[r > 0].sum(), -r[r <= 0].sum()
+    return wins / losses if losses > 0 else float("inf")
+
+
+def _line(df):
+    if df is None or len(df) == 0:
+        return "нет сделок"
+    r = df["r"].values
+    n = len(r)
+    se = r.std(ddof=1) / np.sqrt(n) if n > 1 else 0.0
+    return (f"n={n}, WR {100 * (r > 0).mean():.1f}%, чистая {r.mean():+.3f}±{se:.3f}R, "
+            f"до комиссии {df['gross'].mean():+.3f}R, PF {_pf(r):.2f}")
+
+
+def run_diagnostics(data, btc1h_raw, a):
+    """Возвращает список текстовых блоков (каждый влезает в одно сообщение Telegram)."""
+    per_symbol, split_ts, notes = prepare_all(data, btc1h_raw, a, min(3, a.min_score))
+    if not per_symbol:
+        return ["Нет данных для диагностики."]
+    ok = lambda s: s >= a.min_score
+    base = _sim_all(per_symbol, a, ok)
+    if base.empty:
+        return ["Сделок нет: снизьте минимальный балл или увеличьте число дней/пар."]
+    stop_mult = getattr(a, "stop_mult", 1.5)
+    out = [
+        f"🔬 Диагностика: {a.days} дн., балл ≥{a.min_score}, цель {a.rr:g}R, стоп {stop_mult:g} ATR\n"
+        f"Комиссия {a.fee * 100:.3f}%/сторону, проскальзывание {a.slip * 100:.3f}%/сторону. Сделок: {len(base)}\n"
+        f"(\"до комиссии\" = результат без комиссии, но с проскальзыванием)"
+    ]
+
+    # 1) издержки
+    a0 = copy.copy(a)
+    a0.fee, a0.slip = 0.0, 0.0
+    free = _sim_all(per_symbol, a0, ok)
+    se_free = free["r"].std(ddof=1) / np.sqrt(len(free)) if len(free) > 1 else 0.0
+    m_free = free["r"].mean()
+    if m_free - 2 * se_free > 0.05:
+        verdict = ("ДО издержек есть положительное преимущество, главная проблема в издержках. "
+                   "Следующий шаг: этап 2 (H1-H5), цель - сократить долю издержек в риске.")
+    elif m_free + 2 * se_free < -0.02:
+        verdict = ("Даже БЕЗ издержек результат отрицательный: у сигналов нет преимущества, одними издержками "
+                   "это не объяснить. Нужны другие сетапы или таймфрейм (этап 3, при неудаче смена идеи).")
+    else:
+        verdict = ("ДО издержек результат около нуля: сигналы не лучше случайных, издержки превращают ноль в минус. "
+                   "Нужно либо резко снизить издержки (старший таймфрейм, меньше сделок), либо искать сигналы "
+                   "с реальным преимуществом.")
+    out.append(
+        "1) ИЗДЕРЖКИ\n"
+        f"С издержками:\n  IS: {_line(base[base.entry_ts < split_ts])}\n  OOS: {_line(base[base.entry_ts >= split_ts])}\n"
+        f"Без издержек (комиссия 0, проскальзывание 0):\n  IS: {_line(free[free.entry_ts < split_ts])}\n"
+        f"  OOS: {_line(free[free.entry_ts >= split_ts])}\n"
+        f"Комиссия в среднем {base['cost'].mean():.3f}R на сделку; разрыв «без издержек» и «с издержками» "
+        f"{m_free - base['r'].mean():+.3f}R.\n"
+        f"ВЫВОД: {verdict}"
+    )
+
+    # 2) сетапы и направление
+    lines = ["2) СЕТАПЫ И НАПРАВЛЕНИЕ (все данные IS+OOS)"]
+    for strat in sorted(base.strategy.unique()):
+        s = base[base.strategy == strat]
+        lines.append(f"{strat}: {_line(s)}")
+        for side, nm in ((1, "лонг"), (-1, "шорт")):
+            lines.append(f"   {nm}: {_line(s[s.side == side])}")
+    out.append("\n".join(lines))
+
+    # 3) по баллу
+    lines = ["3) ПО БАЛЛУ СИГНАЛА (только сигналы именно этого балла)"]
+    for k in (3, 4, 5):
+        d = _sim_all(per_symbol, a, lambda s, k=k: s == k)
+        lines.append(f"балл {k}: {_line(d)}")
+    out.append("\n".join(lines))
+
+    # 4) размер стопа и издержки
+    sp = base["stop_pct"]
+    lines = [
+        "4) РАЗМЕР СТОПА И ИЗДЕРЖКИ",
+        f"Стоп в % от цены: 25% сделок {sp.quantile(.25):.2f}%, медиана {sp.median():.2f}%, 75% {sp.quantile(.75):.2f}%",
+        f"Комиссия в R: медиана {base['cost'].median():.3f}; сделок, где комиссия > 0.25R: {100 * (base['cost'] > 0.25).mean():.0f}%",
+    ]
+    try:
+        grp = pd.qcut(sp, 3, labels=["узкий стоп", "средний стоп", "широкий стоп"], duplicates="drop")
+        for lab in grp.cat.categories:
+            d = base[grp == lab]
+            lines.append(f"{lab} ({d.stop_pct.min():.2f}-{d.stop_pct.max():.2f}%): {_line(d)}")
+        lines.append("(это гипотеза для проверки на OOS в этапе 2, а не готовый вывод)")
+    except ValueError:
+        pass
+    out.append("\n".join(lines))
+
+    # 5) выходы
+    lines = ["5) КАК ЗАКРЫВАЛИСЬ СДЕЛКИ"]
+    names = {"stop": "по стопу", "tp": "по цели", "time": "по времени"}
+    for rs, nm in names.items():
+        d = base[base.reason == rs]
+        if len(d):
+            lines.append(f"{nm}: {100 * len(d) / len(base):.0f}% сделок, средняя чистая {d['r'].mean():+.2f}R, "
+                         f"медиана {int(d['bars'].median())} свечей")
+    out.append("\n".join(lines))
+
+    # 6) MFE/MAE: ход без цели (только стоп и время)
+    ap = copy.copy(a)
+    ap.rr = 999.0
+    probe = _sim_all(per_symbol, ap, ok)
+    lines = ["6) ХОД ЦЕНЫ ДО СТОПА (без цели; в R)"]
+    for x in (1, 1.5, 2, 3):
+        p = (probe["mfe"] >= x).mean()
+        lines.append(f"доходили до +{x:g}R до стопа/таймаута: {100 * p:.0f}%  "
+                     f"(прикидка до издержек для цели {x:g}R: {x * p - (1 - p):+.2f}R, таймауты как убыток)")
+    win = probe[probe["mfe"] >= 2]
+    if len(win):
+        lines.append(
+            f"Среди дошедших до +2R: глубина просадки по пути медиана {win['mae'].median():.2f}R, "
+            f"у 75% не глубже {win['mae'].quantile(.75):.2f}R"
+        )
+    lines.append(f"Сделок, закрывшихся по времени без цели: {100 * (probe['reason'] == 'time').mean():.0f}%")
+    out.append("\n".join(lines))
+
+    # 7) сессии
+    lines = ["7) СЕССИИ (время входа, UTC)"]
+    for lo_h, hi_h, nm in ((0, 8, "Азия 00-08"), (8, 16, "Европа 08-16"), (16, 24, "США 16-24")):
+        lines.append(f"{nm}: {_line(base[(base.hour >= lo_h) & (base.hour < hi_h)])}")
+    out.append("\n".join(lines))
+
+    # 8) монеты
+    g = base.groupby("symbol")["r"].agg(["count", "mean"])
+    g = g[g["count"] >= 20].sort_values("mean")
+    lines = ["8) МОНЕТЫ (где не менее 20 сделок)"]
+    if len(g):
+        lines.append(f"Прибыльных монет: {int((g['mean'] > 0).sum())} из {len(g)}")
+        lines.append("Лучшие: " + ", ".join(f"{i.split('/')[0]} {v:+.2f}R" for i, v in g["mean"].iloc[::-1].head(3).items()))
+        lines.append("Худшие: " + ", ".join(f"{i.split('/')[0]} {v:+.2f}R" for i, v in g["mean"].head(3).items()))
+    else:
+        lines.append("Слишком мало сделок по отдельным монетам.")
+    lines += [""] + notes
+    lines.append("\nЭто диагностика: наблюдения по группам помогают выбрать гипотезы, но подтверждать их нужно на OOS "
+                 "(этап 2), иначе это подгонка. Не гарантия прибыли.")
+    out.append("\n".join(lines))
+    return out
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--exchange", default="bybit")
@@ -352,8 +522,12 @@ def main():
     p.add_argument("--fee", type=float, default=0.00055)
     p.add_argument("--slip", type=float, default=0.0002)
     p.add_argument("--fund-thr", type=float, default=FUND_THR, help="порог фандинга (доля), 0.0004 = 0.04%%")
+    p.add_argument("--stop-mult", type=float, default=1.5, help="стоп в ATR (по умолчанию 1.5)")
+    p.add_argument("--diag", action="store_true", help="диагностика вместо сравнения вариантов")
+    p.add_argument("--allow-countertrend", action="store_true", help="разрешить сигналы против тренда 1ч (старое поведение)")
     p.add_argument("--refresh", action="store_true")
     a = p.parse_args()
+    a.require_trend = not a.allow_countertrend
 
     ex = getattr(ccxt, a.exchange)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
     symbols = get_universe(ex, a.top, a.min_volume)
@@ -370,6 +544,10 @@ def main():
             )
         except Exception as e:
             print(f"{s}: ошибка загрузки ({e})")
+    if a.diag:
+        for block in run_diagnostics(data, btc1h, a):
+            print("\n" + block)
+        return
     run_backtest(data, btc1h, a)
     print(
         "\nКак читать: сравнивайте строки OOS. Фильтр стоит включать, только если он улучшает OOS "

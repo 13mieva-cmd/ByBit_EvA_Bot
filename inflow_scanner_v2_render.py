@@ -17,6 +17,11 @@ inflow_scanner_v3_render.py
   USE_FUNDING      1 = блокировать лонг при высоком +фандинге, шорт при низком (по умолчанию 0)
   USE_OI           1 = пробои только при росте открытого интереса за 4ч (по умолчанию 0)
   FUND_THR         порог фандинга, доля (0.0004 = 0.04%)                (по умолчанию 0.0004)
+  REQUIRE_TREND    1 = сигнал только по тренду 1ч, против тренда не торгуем (по умолчанию 1)
+  COOLDOWN_HOURS   пауза по монете после сигнала; за это время противоположные и
+                   повторные сигналы по ней не приходят                (по умолчанию 4)
+  STORM_MULT       пауза всех сигналов при шторме BTC: средний диапазон 15м свечи за
+                   2ч в N раз больше нормы; 0 = выключено               (по умолчанию 2.0)
   PORT             Render задаёт сам
 
 Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
@@ -52,6 +57,10 @@ USE_REGIME = os.getenv("USE_REGIME", "0").strip() == "1"
 USE_FUNDING = os.getenv("USE_FUNDING", "0").strip() == "1"
 USE_OI = os.getenv("USE_OI", "0").strip() == "1"
 FUND_THR = float(os.getenv("FUND_THR", "0.0004"))
+REQUIRE_TREND = os.getenv("REQUIRE_TREND", "1").strip() == "1"
+COOLDOWN_HOURS = float(os.getenv("COOLDOWN_HOURS", "4"))
+STORM_MULT = float(os.getenv("STORM_MULT", "2.0"))
+LAST_SIGNAL = {}  # symbol -> (направление, время), для паузы по монете
 TREND_SETUPS = ("Откат к EMA20", "Пробой диапазона")  # трендовые сетапы: блокируются во флэте
 OI_SETUPS = ("Пробой диапазона", "Пробой после сжатия")  # пробои: нужен рост OI
 
@@ -229,7 +238,11 @@ def htf_trend(df):
 
 
 # ----------------------------- сигналы -----------------------------
-def check_signals(df15, trend1h, btc_trend, side):
+def check_signals(df15, trend1h, btc_trend, side, require_trend=None):
+    if require_trend is None:
+        require_trend = REQUIRE_TREND
+    if require_trend and trend1h != side:
+        return []  # против тренда 1ч или без тренда не торгуем
     r = df15.iloc[-1]
     prev = df15.iloc[-4:-1]
     out = []
@@ -341,6 +354,25 @@ def scan_once(ex, symbols, seen):
         log("BTC тренд недоступен:", e)
         btc_trend = 0
 
+    if STORM_MULT > 0:
+        try:
+            ratio = btc_storm_ratio(fetch_df(ex, BTC_SYMBOL, "15m"))
+        except Exception as e:
+            log("Шторм BTC: не удалось оценить:", e)
+            ratio = 0.0
+        storm = ratio > STORM_MULT
+        STATE["btc_ratio"] = round(ratio, 2)
+        if storm != STATE.get("storm", False):
+            STATE["storm"] = storm
+            send_telegram(
+                f"🌪 BTC штормит (волатильность x{ratio:.1f} от нормы). Сигналы приостановлены до успокоения."
+                if storm else
+                f"✅ Волатильность BTC вернулась в норму (x{ratio:.1f}). Сигналы возобновлены."
+            )
+        if storm:
+            log(f"Шторм BTC x{ratio:.1f}: скан пропущен")
+            return [], 0
+
     found, errors = [], 0
     for sym in symbols:
         try:
@@ -364,7 +396,30 @@ def scan_once(ex, symbols, seen):
                 found.append(build_signal(sym, side, name, score, why, r, reg))
     found.sort(key=lambda s: s["score"], reverse=True)
     found = enrich_and_filter(ex, found)
+    found = apply_cooldown(found)
     return found, errors
+
+
+def btc_storm_ratio(df15):
+    """Средний диапазон последних 8 свечей 15м (2ч) относительно нормы (средний ATR за 96 свечей)."""
+    base = df15["atr"].rolling(96).mean().iloc[-1]
+    if not base or np.isnan(base) or base <= 0:
+        return 0.0
+    return float(true_range(df15).tail(8).mean() / base)
+
+
+def apply_cooldown(found):
+    """Одна монета - одно направление в течение COOLDOWN_HOURS. Остальные сигналы по ней подавляются."""
+    out, now = [], time.time()
+    for s in found:  # found уже отсортирован по баллу, побеждает самый сильный
+        prev = LAST_SIGNAL.get(s["symbol"])
+        if prev and now - prev[1] < COOLDOWN_HOURS * 3600:
+            kind = "противоположный" if prev[0] != s["dir"] else "повторный"
+            log(f"Сигнал {s['symbol']} {s['side']} подавлен ({kind}, пауза {COOLDOWN_HOURS:g}ч)")
+            continue
+        LAST_SIGNAL[s["symbol"]] = (s["dir"], now)
+        out.append(s)
+    return out
 
 
 def seconds_to_next_close(period=900, delay=8):
@@ -382,7 +437,9 @@ def scanner_loop():
         f"Таймфреймы: тренд 1ч, вход 15м. Сигналы будут приходить сюда.\n"
         f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
         f"OI {'ВКЛ' if USE_OI else 'выкл'} (контекст показывается всегда)\n"
-        f"Команды: /backtest, /status, /help"
+        f"Правила: только по тренду 1ч {'ДА' if REQUIRE_TREND else 'нет'}, пауза по монете {COOLDOWN_HOURS:g}ч, "
+        f"фильтр шторма BTC {'x' + format(STORM_MULT, 'g') if STORM_MULT > 0 else 'выкл'}\n"
+        f"Команды: /backtest, /diag, /status, /help"
     )
 
     while True:
@@ -440,6 +497,8 @@ HELP_TEXT = (
     "Команды:\n"
     "/backtest - бэктест (90 дней, топ-20 пар, мин. балл из MIN_SCORE)\n"
     "/backtest 180 30 4 - дни, число пар, мин. балл (дни до 180, пар до 30)\n"
+    "/diag - диагностика стратегии: откуда убыток (издержки, сетапы, стоп, монеты)\n"
+    "/diag 180 30 4 - те же параметры: дни, пар, мин. балл\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -478,13 +537,56 @@ def format_backtest(table, days, top, min_score, rr):
     return "\n".join(lines)
 
 
-def run_backtest_job(days, top, min_score):
+def _load_backtest_data(bt, days, top):
+    """Скачивает историю для бэктеста/диагностики. Возвращает (data, btc1h) или (None, None)."""
+    bt.CACHE_DIR = "/tmp/inflow_cache"
+    ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    symbols = get_universe(ex, top, MIN_VOLUME)
+    if not symbols:
+        raise RuntimeError("биржа не отдала список пар")
+    btc1h = bt.fetch_ohlcv_history(ex, BTC_SYMBOL, "1h", days, True)
+    data = {}
+    for n, s in enumerate(symbols, 1):
+        try:
+            data[s] = (
+                bt.fetch_ohlcv_history(ex, s, "15m", days, True),
+                bt.fetch_ohlcv_history(ex, s, "1h", days, True),
+                bt.fetch_funding_history(ex, s, days, True),
+                bt.fetch_oi_history(ex, s, days, True),
+            )
+        except Exception as e:
+            log(f"бэктест: {s} не загружен: {str(e)[:100]}")
+        if n % 10 == 0 and n < len(symbols):
+            send_telegram(f"Загружено {n}/{len(symbols)} пар...")
+    return data, btc1h
+
+
+def _send_blocks(blocks, limit=3800):
+    """Отправляет блоки текста, склеивая их в сообщения не длиннее лимита Telegram."""
+    buf = ""
+    for b in blocks:
+        if buf and len(buf) + len(b) + 2 > limit:
+            send_telegram(buf)
+            buf = ""
+        buf = (buf + "\n\n" + b) if buf else b
+    if buf:
+        send_telegram(buf)
+
+
+def _bt_namespace(days, top, min_score, stop_mult=1.5):
+    import argparse
+
+    return argparse.Namespace(
+        days=days, min_score=min_score, rr=2.0, max_bars=96, fee=0.00055, slip=0.0002,
+        fund_thr=FUND_THR, top=top, stop_mult=stop_mult, require_trend=REQUIRE_TREND,
+    )
+
+
+def run_backtest_job(days, top, min_score, mode="backtest"):
     if not BT_LOCK.acquire(blocking=False):
-        send_telegram("⏳ Бэктест уже выполняется, дождитесь результата.")
+        send_telegram("⏳ Бэктест или диагностика уже выполняется, дождитесь результата.")
         return
     try:
-        import argparse
-
         try:
             import backtest_v3 as bt
         except ImportError as e:
@@ -495,33 +597,19 @@ def run_backtest_job(days, top, min_score):
                 f"Нужен файл backtest_v3.py (точно такое имя, маленькими буквами) в корне репозитория."
             )
             return
-        bt.CACHE_DIR = "/tmp/inflow_cache"
+        title = "Диагностика" if mode == "diag" else "Бэктест"
         send_telegram(
-            f"⏳ Бэктест запущен: {days} дн., топ-{top} пар, мин. балл {min_score}. "
+            f"⏳ {title} запущен: {days} дн., топ-{top} пар, мин. балл {min_score}. "
             f"Обычно 5-15 минут, пришлю результат сюда."
         )
-        ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-        symbols = get_universe(ex, top, MIN_VOLUME)
-        if not symbols:
-            raise RuntimeError("биржа не отдала список пар")
-        btc1h = bt.fetch_ohlcv_history(ex, BTC_SYMBOL, "1h", days, True)
-        data = {}
-        for n, s in enumerate(symbols, 1):
-            try:
-                data[s] = (
-                    bt.fetch_ohlcv_history(ex, s, "15m", days, True),
-                    bt.fetch_ohlcv_history(ex, s, "1h", days, True),
-                    bt.fetch_funding_history(ex, s, days, True),
-                    bt.fetch_oi_history(ex, s, days, True),
-                )
-            except Exception as e:
-                log(f"бэктест: {s} не загружен: {str(e)[:100]}")
-            if n % 10 == 0 and n < len(symbols):
-                send_telegram(f"Загружено {n}/{len(symbols)} пар...")
-        a = argparse.Namespace(
-            days=days, min_score=min_score, rr=2.0, max_bars=96,
-            fee=0.00055, slip=0.0002, fund_thr=FUND_THR, top=top,
-        )
+        data, btc1h = _load_backtest_data(bt, days, top)
+        a = _bt_namespace(days, top, min_score)
+        if mode == "diag":
+            if not hasattr(bt, "run_diagnostics"):
+                send_telegram("❌ В backtest_v3.py нет диагностики: загрузите свежую версию файла в GitHub.")
+                return
+            _send_blocks(bt.run_diagnostics(data, btc1h, a))
+            return
         table = bt.run_backtest(data, btc1h, a)
         if table is None or table.empty:
             send_telegram("Бэктест не дал результатов (мало данных). Попробуйте больше дней или пар.")
@@ -530,7 +618,7 @@ def run_backtest_job(days, top, min_score):
     except Exception as e:
         log("Ошибка бэктеста:", e)
         traceback.print_exc()
-        send_telegram(f"❌ Ошибка бэктеста: {str(e)[:300]}")
+        send_telegram(f"❌ Ошибка: {str(e)[:300]}")
     finally:
         BT_LOCK.release()
 
@@ -549,9 +637,10 @@ def handle_command(text):
             f"Сканер работает {up} мин. Сканов: {STATE['scans']}, сигналов отправлено: {STATE['signals_sent']}, "
             f"пар: {STATE['pairs']}. Последний скан: {STATE['last_scan']}. Мин. балл: {MIN_SCORE}. "
             f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
-            f"OI {'ВКЛ' if USE_OI else 'выкл'}."
+            f"OI {'ВКЛ' if USE_OI else 'выкл'}. Шторм BTC: {'ДА' if STATE.get('storm') else 'нет'} "
+            f"(x{STATE.get('btc_ratio', '?')})."
         )
-    elif cmd == "/backtest":
+    elif cmd in ("/backtest", "/diag"):
         try:
             nums = [int(x) for x in args]
         except ValueError:
@@ -560,7 +649,8 @@ def handle_command(text):
         days = min(max(nums[0], 30), 180) if len(nums) > 0 else 90
         top = min(max(nums[1], 5), 30) if len(nums) > 1 else 20
         min_score = min(max(nums[2], 1), 5) if len(nums) > 2 else MIN_SCORE
-        threading.Thread(target=run_backtest_job, args=(days, top, min_score), daemon=True).start()
+        mode = "diag" if cmd == "/diag" else "backtest"
+        threading.Thread(target=run_backtest_job, args=(days, top, min_score, mode), daemon=True).start()
     else:
         send_telegram("Не знаю такую команду.\n" + HELP_TEXT)
 
@@ -574,6 +664,7 @@ def telegram_commands_loop():
             f"{base}/setMyCommands",
             json={"commands": [
                 {"command": "backtest", "description": "Запустить бэктест"},
+                {"command": "diag", "description": "Диагностика стратегии"},
                 {"command": "status", "description": "Состояние сканера"},
                 {"command": "help", "description": "Справка"},
             ]},
