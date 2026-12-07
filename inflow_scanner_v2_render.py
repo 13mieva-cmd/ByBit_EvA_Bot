@@ -22,6 +22,10 @@ inflow_scanner_v3_render.py
                    повторные сигналы по ней не приходят                (по умолчанию 4)
   STORM_MULT       пауза всех сигналов при шторме BTC: средний диапазон 15м свечи за
                    2ч в N раз больше нормы; 0 = выключено               (по умолчанию 2.0)
+  STOP_MULT        стоп в ATR                                           (по умолчанию 1.5)
+  MIN_STOP_PCT     не брать сигналы, где стоп уже N% цены; 0 = выкл     (по умолчанию 0)
+  EXCLUDE_NONCRYPTO 1 = исключать золото/акции/ETF из списка пар        (по умолчанию 1)
+  EXCLUDE_BASES    свои исключения через запятую, например DOGE,PEPE
   PORT             Render задаёт сам
 
 Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
@@ -61,6 +65,15 @@ REQUIRE_TREND = os.getenv("REQUIRE_TREND", "1").strip() == "1"
 COOLDOWN_HOURS = float(os.getenv("COOLDOWN_HOURS", "4"))
 STORM_MULT = float(os.getenv("STORM_MULT", "2.0"))
 LAST_SIGNAL = {}  # symbol -> (направление, время), для паузы по монете
+STOP_MULT = float(os.getenv("STOP_MULT", "1.5"))  # стоп в ATR
+MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "0"))  # не брать сигналы с более узким стопом (% цены), 0 = выкл
+# Не-крипто активы на бирже (золото, акции, ETF): у них другая динамика, в диагностике они дали основной убыток
+DEFAULT_EXCLUDE = {"XAU", "XAUT", "XAG", "NVDA", "TSLA", "AAPL", "MSFT", "GOOGL", "AMZN", "NFLX",
+                   "QQQ", "SPY", "SOXL", "TQQQ", "SQQQ", "MSTR", "COIN", "HOOD", "PLTR"}
+EXCLUDE_ON = os.getenv("EXCLUDE_NONCRYPTO", "1").strip() == "1"
+EXCLUDE_EXTRA = {x.strip().upper() for x in os.getenv("EXCLUDE_BASES", "").split(",") if x.strip()}
+LAST_EXCLUDED = []  # какие активы были исключены при последней сборке списка
+DATA_CACHE = {}  # данные последнего бэктеста, чтобы повторные /exp шли быстро
 TREND_SETUPS = ("Откат к EMA20", "Пробой диапазона")  # трендовые сетапы: блокируются во флэте
 OI_SETUPS = ("Пробой диапазона", "Пробой после сжатия")  # пробои: нужен рост OI
 
@@ -165,7 +178,10 @@ def fetch_df(ex, symbol, tf, limit=300):
     return add_indicators(df).dropna().reset_index(drop=True)
 
 
-def get_universe(ex, top_n, min_volume):
+def get_universe(ex, top_n, min_volume, exclude=None):
+    """Топ ликвидных USDT-перпетуалов. exclude: множество базовых активов (None = по умолчанию)."""
+    if exclude is None:
+        exclude = _excluded(EXCLUDE_ON)
     ex.load_markets()
     tickers = ex.fetch_tickers()
     rows = []
@@ -175,9 +191,18 @@ def get_universe(ex, top_n, min_volume):
             continue
         vol = t.get("quoteVolume") or 0
         if vol >= min_volume:
-            rows.append((sym, vol))
+            rows.append((sym, vol, str(m.get("base", "")).upper()))
     rows.sort(key=lambda x: x[1], reverse=True)
-    return [s for s, _ in rows[:top_n]]
+    out, skipped = [], []
+    for sym, _, base in rows:
+        if len(out) >= top_n:
+            break
+        if base in exclude:
+            skipped.append(base)
+            continue
+        out.append(sym)
+    LAST_EXCLUDED[:] = skipped
+    return out
 
 
 def regime_now(df1h):
@@ -288,7 +313,7 @@ def check_signals(df15, trend1h, btc_trend, side, require_trend=None):
 
 def build_signal(symbol, side, name, score, why, r, reg):
     entry = r.close
-    stop_dist = 1.5 * r.atr
+    stop_dist = STOP_MULT * r.atr
     return {
         "symbol": symbol,
         "dir": side,
@@ -389,6 +414,8 @@ def scan_once(ex, symbols, seen):
             for name, score, why in check_signals(df15, t1h, btc_trend, side):
                 if score < MIN_SCORE:
                     continue
+                if MIN_STOP_PCT > 0 and 100 * STOP_MULT * r.atr / r.close < MIN_STOP_PCT:
+                    continue  # стоп слишком узкий: комиссии съедают сделку
                 key = (sym, name, side, int(r.ts))
                 if key in seen:
                     continue
@@ -439,7 +466,8 @@ def scanner_loop():
         f"OI {'ВКЛ' if USE_OI else 'выкл'} (контекст показывается всегда)\n"
         f"Правила: только по тренду 1ч {'ДА' if REQUIRE_TREND else 'нет'}, пауза по монете {COOLDOWN_HOURS:g}ч, "
         f"фильтр шторма BTC {'x' + format(STORM_MULT, 'g') if STORM_MULT > 0 else 'выкл'}\n"
-        f"Команды: /backtest, /diag, /status, /help"
+        f"Не-крипто активы исключены: {'да' if EXCLUDE_ON else 'нет'}, мин. стоп {MIN_STOP_PCT:g}%, стоп {STOP_MULT:g} ATR\n"
+        f"Команды: /backtest, /diag, /exp, /status, /help"
     )
 
     while True:
@@ -498,7 +526,11 @@ HELP_TEXT = (
     "/backtest - бэктест (90 дней, топ-20 пар, мин. балл из MIN_SCORE)\n"
     "/backtest 180 30 4 - дни, число пар, мин. балл (дни до 180, пар до 30)\n"
     "/diag - диагностика стратегии: откуда убыток (издержки, сетапы, стоп, монеты)\n"
-    "/diag 180 30 4 - те же параметры: дни, пар, мин. балл\n"
+    "/exp - быстрый эксперимент: база и +режим рынка, с проверкой критериев OOS\n"
+    "Параметры для /backtest /diag /exp: дни пар балл, затем через пробел:\n"
+    "  stop=2.5 (стоп в ATR), rr=2 (цель в R), minstop=0.6 (мин. стоп, % цены),\n"
+    "  maxbars=96, fee=0.02 (комиссия, % за сторону), slip=0.02, trend=0/1, excl=0/1\n"
+    "  пример: /exp 90 20 4 stop=2.5 minstop=0.6\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -537,11 +569,21 @@ def format_backtest(table, days, top, min_score, rr):
     return "\n".join(lines)
 
 
-def _load_backtest_data(bt, days, top):
-    """Скачивает историю для бэктеста/диагностики. Возвращает (data, btc1h) или (None, None)."""
+def _excluded(exclude_on):
+    return (DEFAULT_EXCLUDE if exclude_on else set()) | EXCLUDE_EXTRA
+
+
+def _load_backtest_data(bt, days, top, exclude_on=True):
+    """Скачивает историю или берёт из памяти (если те же days/top/excl загружались менее 3 часов назад).
+    Возвращает (data, btc1h, excluded, from_cache)."""
+    key = (days, top, exclude_on)
+    c = DATA_CACHE.get("v")
+    if c and c["key"] == key and time.time() - c["ts"] < 3 * 3600:
+        return c["data"], c["btc"], c["excluded"], True
     bt.CACHE_DIR = "/tmp/inflow_cache"
     ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-    symbols = get_universe(ex, top, MIN_VOLUME)
+    symbols = get_universe(ex, top, MIN_VOLUME, _excluded(exclude_on))
+    excluded = list(LAST_EXCLUDED)
     if not symbols:
         raise RuntimeError("биржа не отдала список пар")
     btc1h = bt.fetch_ohlcv_history(ex, BTC_SYMBOL, "1h", days, True)
@@ -558,7 +600,8 @@ def _load_backtest_data(bt, days, top):
             log(f"бэктест: {s} не загружен: {str(e)[:100]}")
         if n % 10 == 0 and n < len(symbols):
             send_telegram(f"Загружено {n}/{len(symbols)} пар...")
-    return data, btc1h
+    DATA_CACHE["v"] = {"key": key, "ts": time.time(), "data": data, "btc": btc1h, "excluded": excluded}
+    return data, btc1h, excluded, False
 
 
 def _send_blocks(blocks, limit=3800):
@@ -573,16 +616,94 @@ def _send_blocks(blocks, limit=3800):
         send_telegram(buf)
 
 
-def _bt_namespace(days, top, min_score, stop_mult=1.5):
+def _bt_namespace(days, top, min_score, opts=None):
     import argparse
 
-    return argparse.Namespace(
+    ns = argparse.Namespace(
         days=days, min_score=min_score, rr=2.0, max_bars=96, fee=0.00055, slip=0.0002,
-        fund_thr=FUND_THR, top=top, stop_mult=stop_mult, require_trend=REQUIRE_TREND,
+        fund_thr=FUND_THR, top=top, stop_mult=STOP_MULT, min_stop_pct=MIN_STOP_PCT,
+        require_trend=REQUIRE_TREND, one_position=True,
+    )
+    for k, v in (opts or {}).items():
+        setattr(ns, k, v)
+    return ns
+
+
+def _params_text(a):
+    return (
+        f"Параметры: стоп {a.stop_mult:g} ATR, цель {a.rr:g}R, мин. стоп {a.min_stop_pct:g}%, "
+        f"комиссия {a.fee * 100:.3f}%/сторону, проскальзывание {a.slip * 100:.3f}%/сторону, "
+        f"тренд 1ч {'обязателен' if a.require_trend else 'не обязателен'}, макс. {a.max_bars} свечей в сделке"
     )
 
 
-def run_backtest_job(days, top, min_score, mode="backtest"):
+def format_experiment(table, a, days, top, min_score):
+    lines = [f"🧪 Эксперимент: {days} дн., топ-{top} пар, балл ≥{min_score}", _params_text(a), ""]
+    for label in list(table["вариант"].unique())[:2]:  # база и «+режим рынка»
+        sub = table[table["вариант"] == label]
+        lines.append(label)
+        for _, r in sub.iterrows():
+            lines.append(
+                f"  {r['часть']}: сделок {int(r['сделок'])}, WR {r['winrate%']}%, "
+                f"ср.R {r['средн.R']:+.3f}±{r['±SE']:.3f}, PF {r['PF']}, ΣR {r['сумма R']:+.1f}, DD {r['макс.просадка R']}"
+            )
+        is_, oos = sub[sub["часть"] == "IS"].iloc[0], sub[sub["часть"] == "OOS"].iloc[0]
+        fails, n = [], int(oos["сделок"])
+        if n < 150:
+            fails.append(f"мало сделок на OOS ({n} < 150)")
+        if oos["средн.R"] < 0.10:
+            fails.append(f"ср.R {oos['средн.R']:+.3f} < +0.10")
+        if oos["PF"] < 1.3:
+            fails.append(f"PF {oos['PF']} < 1.3")
+        if oos["средн.R"] - 2 * oos["±SE"] <= 0:
+            fails.append("прибыль не отличима от нуля (ср.R − 2·SE ≤ 0)")
+        lines.append("  ✅ критерии OOS пройдены" if not fails else "  ❌ не пройдено: " + "; ".join(fails))
+        if n and abs(is_["средн.R"] - oos["средн.R"]) > 0.15:
+            lines.append("  ⚠️ IS и OOS сильно различаются: результат нестабилен между периодами")
+        lines.append("")
+    lines.append(
+        "Критерии OOS: не менее 150 сделок, ср.R ≥ +0.10, PF ≥ 1.3 и ср.R − 2·SE > 0. Даже при успехе повторите на "
+        "180 днях и других монетах, это не гарантия прибыли. Остальные фильтры: /backtest с теми же параметрами."
+    )
+    return "\n".join(lines)
+
+
+OPT_LIMITS = {
+    "stop": ("stop_mult", 0.5, 6.0),
+    "rr": ("rr", 0.5, 6.0),
+    "minstop": ("min_stop_pct", 0.0, 5.0),
+    "maxbars": ("max_bars", 8, 400),
+    "fee": ("fee", 0.0, 0.2),  # вводится в процентах за сторону, например fee=0.02
+    "slip": ("slip", 0.0, 0.2),
+}
+
+
+def parse_cmd_args(args):
+    """'90 20 4 stop=2.5 minstop=0.6 trend=0' -> ([90, 20, 4], {...}). ValueError при ошибке."""
+    nums, opts = [], {}
+    off = ("0", "off", "нет", "no", "false")
+    for x in args:
+        if "=" in x:
+            k, v = x.split("=", 1)
+            k = k.lower()
+            if k in OPT_LIMITS:
+                name, lo, hi = OPT_LIMITS[k]
+                val = min(max(float(v.replace(",", ".")), lo), hi)
+                if k in ("fee", "slip"):
+                    val /= 100
+                opts[name] = int(val) if name == "max_bars" else val
+            elif k == "trend":
+                opts["require_trend"] = v.lower() not in off
+            elif k == "excl":
+                opts["exclude_on"] = v.lower() not in off
+            else:
+                raise ValueError(f"неизвестный параметр {k}")
+        else:
+            nums.append(int(x))
+    return nums, opts
+
+
+def run_backtest_job(days, top, min_score, mode="backtest", opts=None):
     if not BT_LOCK.acquire(blocking=False):
         send_telegram("⏳ Бэктест или диагностика уже выполняется, дождитесь результата.")
         return
@@ -597,13 +718,19 @@ def run_backtest_job(days, top, min_score, mode="backtest"):
                 f"Нужен файл backtest_v3.py (точно такое имя, маленькими буквами) в корне репозитория."
             )
             return
-        title = "Диагностика" if mode == "diag" else "Бэктест"
+        opts = dict(opts or {})
+        exclude_on = opts.pop("exclude_on", EXCLUDE_ON)
+        a = _bt_namespace(days, top, min_score, opts)
+        title = {"diag": "Диагностика", "exp": "Эксперимент"}.get(mode, "Бэктест")
         send_telegram(
-            f"⏳ {title} запущен: {days} дн., топ-{top} пар, мин. балл {min_score}. "
-            f"Обычно 5-15 минут, пришлю результат сюда."
+            f"⏳ {title} запущен: {days} дн., топ-{top} пар, мин. балл {min_score}.\n{_params_text(a)}\n"
+            f"Если те же дни/пары уже загружались недавно, данные берутся из памяти (быстро), иначе 5-15 минут."
         )
-        data, btc1h = _load_backtest_data(bt, days, top)
-        a = _bt_namespace(days, top, min_score)
+        data, btc1h, excluded, cached = _load_backtest_data(bt, days, top, exclude_on)
+        if excluded:
+            send_telegram("Исключены из списка как не-крипто (золото, акции, ETF): " + ", ".join(excluded))
+        elif not exclude_on:
+            send_telegram("⚠️ Исключение не-крипто активов выключено (excl=0).")
         if mode == "diag":
             if not hasattr(bt, "run_diagnostics"):
                 send_telegram("❌ В backtest_v3.py нет диагностики: загрузите свежую версию файла в GitHub.")
@@ -612,7 +739,9 @@ def run_backtest_job(days, top, min_score, mode="backtest"):
             return
         table = bt.run_backtest(data, btc1h, a)
         if table is None or table.empty:
-            send_telegram("Бэктест не дал результатов (мало данных). Попробуйте больше дней или пар.")
+            send_telegram("Результатов нет (мало данных). Попробуйте больше дней или пар.")
+        elif mode == "exp":
+            send_telegram(format_experiment(table, a, days, top, min_score))
         else:
             send_telegram(format_backtest(table, days, top, min_score, a.rr))
     except Exception as e:
@@ -637,20 +766,21 @@ def handle_command(text):
             f"Сканер работает {up} мин. Сканов: {STATE['scans']}, сигналов отправлено: {STATE['signals_sent']}, "
             f"пар: {STATE['pairs']}. Последний скан: {STATE['last_scan']}. Мин. балл: {MIN_SCORE}. "
             f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
-            f"OI {'ВКЛ' if USE_OI else 'выкл'}. Шторм BTC: {'ДА' if STATE.get('storm') else 'нет'} "
+            f"OI {'ВКЛ' if USE_OI else 'выкл'}. Мин. стоп {MIN_STOP_PCT:g}%. "
+            f"Не-крипто исключены: {'да' if EXCLUDE_ON else 'нет'}. Шторм BTC: {'ДА' if STATE.get('storm') else 'нет'} "
             f"(x{STATE.get('btc_ratio', '?')})."
         )
-    elif cmd in ("/backtest", "/diag"):
+    elif cmd in ("/backtest", "/diag", "/exp"):
         try:
-            nums = [int(x) for x in args]
-        except ValueError:
-            send_telegram("Числа нужны так: /backtest 90 20 4 (дни, пар, мин. балл)")
+            nums, opts = parse_cmd_args(args)
+        except ValueError as e:
+            send_telegram(f"Не понял параметры ({e}).\n" + HELP_TEXT)
             return
         days = min(max(nums[0], 30), 180) if len(nums) > 0 else 90
         top = min(max(nums[1], 5), 30) if len(nums) > 1 else 20
         min_score = min(max(nums[2], 1), 5) if len(nums) > 2 else MIN_SCORE
-        mode = "diag" if cmd == "/diag" else "backtest"
-        threading.Thread(target=run_backtest_job, args=(days, top, min_score, mode), daemon=True).start()
+        mode = {"/diag": "diag", "/exp": "exp"}.get(cmd, "backtest")
+        threading.Thread(target=run_backtest_job, args=(days, top, min_score, mode, opts), daemon=True).start()
     else:
         send_telegram("Не знаю такую команду.\n" + HELP_TEXT)
 
@@ -665,6 +795,7 @@ def telegram_commands_loop():
             json={"commands": [
                 {"command": "backtest", "description": "Запустить бэктест"},
                 {"command": "diag", "description": "Диагностика стратегии"},
+                {"command": "exp", "description": "Эксперимент с параметрами"},
                 {"command": "status", "description": "Состояние сканера"},
                 {"command": "help", "description": "Справка"},
             ]},

@@ -229,6 +229,8 @@ def simulate(sym, df15, signals, flags, a):
         dist = stop_mult * atr_v[i]
         if dist <= 0:
             continue
+        if 100 * dist / o[j] < getattr(a, "min_stop_pct", 0.0):
+            continue  # стоп слишком узкий: комиссии съедают сделку
         entry = o[j] * (1 + side * a.slip)
         stop = entry - side * dist
         tp = entry + side * a.rr * dist
@@ -523,6 +525,8 @@ def main():
     p.add_argument("--slip", type=float, default=0.0002)
     p.add_argument("--fund-thr", type=float, default=FUND_THR, help="порог фандинга (доля), 0.0004 = 0.04%%")
     p.add_argument("--stop-mult", type=float, default=1.5, help="стоп в ATR (по умолчанию 1.5)")
+    p.add_argument("--min-stop-pct", type=float, default=0.0, help="не брать сигналы с более узким стопом (%% цены)")
+    p.add_argument("--include-noncrypto", action="store_true", help="не исключать золото/акции/ETF из списка пар")
     p.add_argument("--diag", action="store_true", help="диагностика вместо сравнения вариантов")
     p.add_argument("--allow-countertrend", action="store_true", help="разрешить сигналы против тренда 1ч (старое поведение)")
     p.add_argument("--refresh", action="store_true")
@@ -530,7 +534,7 @@ def main():
     a.require_trend = not a.allow_countertrend
 
     ex = getattr(ccxt, a.exchange)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-    symbols = get_universe(ex, a.top, a.min_volume)
+    symbols = get_universe(ex, a.top, a.min_volume, set() if a.include_noncrypto else None)
     print(f"Скачиваю историю {a.days} дн. (свечи, фандинг, OI) для {len(symbols)} пар...")
     btc1h = fetch_ohlcv_history(ex, "BTC/USDT:USDT", "1h", a.days, a.refresh)
     data = {}
