@@ -467,7 +467,7 @@ def scanner_loop():
         f"Правила: только по тренду 1ч {'ДА' if REQUIRE_TREND else 'нет'}, пауза по монете {COOLDOWN_HOURS:g}ч, "
         f"фильтр шторма BTC {'x' + format(STORM_MULT, 'g') if STORM_MULT > 0 else 'выкл'}\n"
         f"Не-крипто активы исключены: {'да' if EXCLUDE_ON else 'нет'}, мин. стоп {MIN_STOP_PCT:g}%, стоп {STOP_MULT:g} ATR\n"
-        f"Команды: /backtest, /diag, /exp, /status, /help"
+        f"Команды: /backtest, /diag, /exp, /exp4h, /status, /help"
     )
 
     while True:
@@ -531,6 +531,10 @@ HELP_TEXT = (
     "  stop=2.5 (стоп в ATR), rr=2 (цель в R), minstop=0.6 (мин. стоп, % цены),\n"
     "  maxbars=96, fee=0.02 (комиссия, % за сторону), slip=0.02, trend=0/1, excl=0/1\n"
     "  пример: /exp 90 20 4 stop=2.5 minstop=0.6\n"
+    "/exp4h - тест трендовой стратегии на 4ч/дневном ТФ (по умолчанию 2 года, 30 пар)\n"
+    "  параметры: годы пар, затем ch=20 (канал входа, дни) exit=10 stop=3 ema=100 shorts=1/0\n"
+    "  fee=0.055 slip=0.05 fund=0.01 (проценты) hold=120 grid=1 (сетка соседних параметров) excl=1/0\n"
+    "  пример: /exp4h 3 30 grid=1\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -752,6 +756,92 @@ def run_backtest_job(days, top, min_score, mode="backtest", opts=None):
         BT_LOCK.release()
 
 
+HTF_OPT = {  # ключ: (поле, мин, макс); fee/slip/fund вводятся в процентах
+    "ch": ("entry_n", 3, 120),
+    "exit": ("exit_n", 2, 60),
+    "stop": ("stop_mult", 0.5, 10.0),
+    "ema": ("trend_n", 20, 300),
+    "hold": ("max_hold_days", 5, 365),
+    "fee": ("fee", 0.0, 0.2),
+    "slip": ("slip", 0.0, 0.5),
+    "fund": ("fund", -0.1, 0.1),
+}
+
+
+def parse_htf_args(args):
+    """'2 30 ch=20 stop=3 shorts=0 grid=1' -> ([2, 30], {...}). ValueError при ошибке."""
+    nums, opts = [], {}
+    off = ("0", "off", "нет", "no", "false")
+    for x in args:
+        if "=" in x:
+            k, v = x.split("=", 1)
+            k = k.lower()
+            if k in HTF_OPT:
+                name, lo, hi = HTF_OPT[k]
+                val = min(max(float(v.replace(",", ".")), lo), hi)
+                if k in ("fee", "slip", "fund"):
+                    val /= 100
+                opts[name] = int(val) if name in ("entry_n", "exit_n", "trend_n", "max_hold_days") else val
+            elif k in ("shorts", "grid", "excl"):
+                opts[{"shorts": "shorts", "grid": "grid", "excl": "exclude_on"}[k]] = v.lower() not in off
+            else:
+                raise ValueError(f"неизвестный параметр {k}")
+        else:
+            nums.append(float(x.replace(",", ".")))
+    return nums, opts
+
+
+HTF_CACHE = {}
+
+
+def run_htf_job(years, top, opts):
+    if not BT_LOCK.acquire(blocking=False):
+        send_telegram("⏳ Бэктест или диагностика уже выполняется, дождитесь результата.")
+        return
+    try:
+        try:
+            import backtest_htf as bh
+        except ImportError as e:
+            files = ", ".join(sorted(f for f in os.listdir(".") if f.endswith(".py")))
+            send_telegram(
+                f"❌ Не удалось подключить backtest_htf.\nПричина Python: {e}\n"
+                f"Python-файлы рядом со сканером: {files}\n"
+                f"Нужен файл backtest_htf.py (точно такое имя) в корне репозитория."
+            )
+            return
+        opts = dict(opts or {})
+        exclude_on = opts.pop("exclude_on", EXCLUDE_ON)
+        grid = opts.pop("grid", False)
+        p = bh.default_params(years, top)
+        for k, v in opts.items():
+            setattr(p, k, v)
+        send_telegram(
+            f"⏳ Тест на старших таймфреймах запущен: {years:g} г., топ-{top} пар.\n{bh.params_text(p)}\n"
+            f"Если те же годы/пары уже загружались недавно, данные берутся из памяти, иначе 3-10 минут."
+        )
+        key = (years, top, exclude_on)
+        c = HTF_CACHE.get("v")
+        if c and c["key"] == key and time.time() - c["ts"] < 3 * 3600:
+            data, excluded = c["data"], c["excluded"]
+        else:
+            ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+            symbols = get_universe(ex, top, MIN_VOLUME, _excluded(exclude_on))
+            excluded = list(LAST_EXCLUDED)
+            if not symbols:
+                raise RuntimeError("биржа не отдала список пар")
+            data = bh.load_data(ex, symbols, years, progress=send_telegram)
+            HTF_CACHE["v"] = {"key": key, "ts": time.time(), "data": data, "excluded": excluded}
+        if excluded:
+            send_telegram("Исключены из списка как не-крипто (золото, акции, ETF): " + ", ".join(excluded))
+        _send_blocks(bh.run_htf(data, p, grid=grid))
+    except Exception as e:
+        log("Ошибка теста старших ТФ:", e)
+        traceback.print_exc()
+        send_telegram(f"❌ Ошибка: {str(e)[:300]}")
+    finally:
+        BT_LOCK.release()
+
+
 def handle_command(text):
     parts = text.strip().split()
     if not parts:
@@ -770,6 +860,15 @@ def handle_command(text):
             f"Не-крипто исключены: {'да' if EXCLUDE_ON else 'нет'}. Шторм BTC: {'ДА' if STATE.get('storm') else 'нет'} "
             f"(x{STATE.get('btc_ratio', '?')})."
         )
+    elif cmd == "/exp4h":
+        try:
+            nums, opts = parse_htf_args(args)
+        except ValueError as e:
+            send_telegram(f"Не понял параметры ({e}).\n" + HELP_TEXT)
+            return
+        years = min(max(nums[0], 1.0), 3.0) if len(nums) > 0 else 2.0
+        top = int(min(max(nums[1], 5), 30)) if len(nums) > 1 else 30
+        threading.Thread(target=run_htf_job, args=(years, top, opts), daemon=True).start()
     elif cmd in ("/backtest", "/diag", "/exp"):
         try:
             nums, opts = parse_cmd_args(args)
@@ -796,6 +895,7 @@ def telegram_commands_loop():
                 {"command": "backtest", "description": "Запустить бэктест"},
                 {"command": "diag", "description": "Диагностика стратегии"},
                 {"command": "exp", "description": "Эксперимент с параметрами"},
+                {"command": "exp4h", "description": "Тест на старших таймфреймах"},
                 {"command": "status", "description": "Состояние сканера"},
                 {"command": "help", "description": "Справка"},
             ]},
