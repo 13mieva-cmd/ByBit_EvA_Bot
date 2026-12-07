@@ -531,7 +531,7 @@ HELP_TEXT = (
     "  stop=2.5 (стоп в ATR), rr=2 (цель в R), minstop=0.6 (мин. стоп, % цены),\n"
     "  maxbars=96, fee=0.02 (комиссия, % за сторону), slip=0.02, trend=0/1, excl=0/1\n"
     "  пример: /exp 90 20 4 stop=2.5 minstop=0.6\n"
-    "/exp4h - тест трендовой стратегии на 4ч/дневном ТФ (по умолчанию 2 года, 30 пар)\n"
+    "/exp4h - тест трендовой стратегии на 4ч/дневном ТФ (по умолчанию 2 года, 30 пар, до 5 лет)\n"
     "  параметры: годы пар, затем ch=20 (канал входа, дни) exit=10 stop=3 ema=100 shorts=1/0\n"
     "  fee=0.055 slip=0.05 fund=0.01 (проценты) hold=120 grid=1 (сетка соседних параметров) excl=1/0\n"
     "  пример: /exp4h 3 30 grid=1\n"
@@ -866,7 +866,7 @@ def handle_command(text):
         except ValueError as e:
             send_telegram(f"Не понял параметры ({e}).\n" + HELP_TEXT)
             return
-        years = min(max(nums[0], 1.0), 3.0) if len(nums) > 0 else 2.0
+        years = min(max(nums[0], 1.0), 5.0) if len(nums) > 0 else 2.0
         top = int(min(max(nums[1], 5), 30)) if len(nums) > 1 else 30
         threading.Thread(target=run_htf_job, args=(years, top, opts), daemon=True).start()
     elif cmd in ("/backtest", "/diag", "/exp"):
@@ -877,7 +877,7 @@ def handle_command(text):
             return
         days = min(max(nums[0], 30), 180) if len(nums) > 0 else 90
         top = min(max(nums[1], 5), 30) if len(nums) > 1 else 20
-        min_score = min(max(nums[2], 1), 5) if len(nums) > 2 else MIN_SCORE
+        min_score = min(max(nums[2], 1), 5) if len(nums) > 2 else min(MIN_SCORE, 5)
         mode = {"/diag": "diag", "/exp": "exp"}.get(cmd, "backtest")
         threading.Thread(target=run_backtest_job, args=(days, top, min_score, mode, opts), daemon=True).start()
     else:
