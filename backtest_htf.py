@@ -260,6 +260,9 @@ def run_htf(data, p, grid=False, meta=None):
         f"Все: {line(df)}\nIS: {line(is_)}\nOOS: {line(oos)}\n"
         f"Лонги: {line(df[df.side == 1])}\nШорты: {line(df[df.side == -1])}\n"
         f"Макс. просадка (сумма R по порядку выходов): {max_dd(df):.1f}R"
+        + (lambda o: (f"\nНе закрыто на конец данных: {len(o)} сделок (оценены по последней цене), ΣR {o['r'].sum():+.1f}; "
+                      f"по закрытым сделкам ср.R {df[df.reason != 'конец данных']['r'].mean():+.3f}") if len(o) else "")(
+            df[df.reason == "конец данных"])
     )
 
     out.append(
@@ -303,6 +306,7 @@ def run_htf(data, p, grid=False, meta=None):
         out.append(liquidity_groups(data, p))
     else:
         out.append("5) ПО ГРУППАМ ЛИКВИДНОСТИ: монет не больше 10. Для разбивки запустите, например, /exp4h 3 60 minvol=10.")
+    out.append(portfolio_view(df, data))
 
     # критерии
     r_oos = oos["r"].values
@@ -322,7 +326,7 @@ def run_htf(data, p, grid=False, meta=None):
     if pos_share < 0.55:
         fails.append(f"прибыльных кварталов {100 * pos_share:.0f}% < 55%")
     out.append(
-        "6) КРИТЕРИИ (OOS)\n"
+        "7) КРИТЕРИИ (OOS)\n"
         + ("✅ Все критерии пройдены. Это повод для проверки на других монетах и периодах и форвард-теста без денег, "
            "а не для торговли." if not fails else "❌ Не пройдено: " + "; ".join(fails))
         + "\n\nОграничения: список монет по текущему объёму (смещение выжившего приукрашивает лонги), фандинг "
@@ -382,6 +386,36 @@ def liquidity_groups(data, p):
     return "\n".join(lines)
 
 
+def portfolio_view(df, data):
+    """Те же сделки, но с лимитом одновременных позиций (на практике нельзя держать 50 сразу).
+    Сделки по монетам независимы, поэтому пропуск одной не меняет остальные."""
+    import heapq
+
+    rank = {s: i for i, s in enumerate(data)}
+    d = df.assign(rank_=df["symbol"].map(rank)).sort_values(["entry_ts", "rank_"])
+    lines = ["6) ПОРТФЕЛЬ С ЛИМИТОМ ОДНОВРЕМЕННЫХ ПОЗИЦИЙ (при совпадении времени первыми берутся более ликвидные монеты)"]
+    for cap in (5, 10, 20):
+        heap, acc = [], []
+        for row in d.itertuples():
+            while heap and heap[0] <= row.entry_ts:
+                heapq.heappop(heap)
+            if len(heap) < cap:
+                heapq.heappush(heap, row.exit_ts)
+                acc.append(row.Index)
+        sub = df.loc[acc]
+        if sub.empty:
+            continue
+        r = sub["r"].values
+        lines.append(
+            f"не более {cap}: сделок {len(sub)} из {len(df)}, ср.R {r.mean():+.3f}, ΣR {r.sum():+.1f}, "
+            f"макс. просадка {max_dd(sub):.1f}R | при риске 0.25% капитала на сделку ≈ {r.sum() * 0.25:+.0f}% за период, "
+            f"просадка ≈ {max_dd(sub) * 0.25:.0f}%"
+        )
+    lines.append("Проценты: простая сумма без реинвестирования, просадка только по закрытым сделкам (реальная глубже), "
+                 "результат тестовый, не прогноз и не гарантия.")
+    return "\n".join(lines)
+
+
 def run_grid(data, p):
     """Соседние параметры: нужно ПЛАТО (прибыльны многие ячейки), а не один пик."""
     chs, stops = (10, 20, 40), (2.0, 3.0, 4.0)
@@ -409,7 +443,7 @@ def run_grid(data, p):
         rows_oos.append(f"вход {ch:>2} дн.: " + " | ".join(ro))
     hdr = "стоп " + " | ".join(f"{s:g} ATR" for s in stops)
     return (
-        "7) СЕТКА СОСЕДНИХ ПАРАМЕТРОВ: ср.R (число сделок), выход по каналу и прочее как выше\n"
+        "8) СЕТКА СОСЕДНИХ ПАРАМЕТРОВ: ср.R (число сделок), выход по каналу и прочее как выше\n"
         f"Весь период [{hdr}]\n" + "\n".join(rows_all) + f"\nТолько OOS [{hdr}]\n" + "\n".join(rows_oos)
         + f"\nПоложительных ячеек на OOS: {pos_oos} из 9. Если прибыльна одна-две ячейки, это подгонка; "
           "параметры не выбирайте по таблице, она нужна только для проверки плато."
