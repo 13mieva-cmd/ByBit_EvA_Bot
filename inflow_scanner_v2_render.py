@@ -26,6 +26,10 @@ inflow_scanner_v3_render.py
   MIN_STOP_PCT     не брать сигналы, где стоп уже N% цены; 0 = выкл     (по умолчанию 0)
   EXCLUDE_NONCRYPTO 1 = исключать золото/акции/ETF из списка пар        (по умолчанию 1)
   EXCLUDE_BASES    свои исключения через запятую, например DOGE,PEPE
+  POSITIONS_FILE   файл, где хранятся ваши позиции (по умолчанию positions.json)
+  POS_EXIT_DAYS    канал выхода для подсказок по позициям, дней   (по умолчанию 10)
+  POS_EMA_DAYS     дневная EMA тренда для подсказок, дней         (по умолчанию 100)
+  POS_DIGEST_HOUR  час UTC ежедневной сводки по позициям          (по умолчанию 7)
   PORT             Render задаёт сам
 
 Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
@@ -33,6 +37,7 @@ inflow_scanner_v3_render.py
 
 Это инструмент поиска идей, а не гарантия прибыли и не инвестсовет.
 """
+import json
 import os
 import threading
 import time
@@ -467,7 +472,8 @@ def scanner_loop():
         f"Правила: только по тренду 1ч {'ДА' if REQUIRE_TREND else 'нет'}, пауза по монете {COOLDOWN_HOURS:g}ч, "
         f"фильтр шторма BTC {'x' + format(STORM_MULT, 'g') if STORM_MULT > 0 else 'выкл'}\n"
         f"Не-крипто активы исключены: {'да' if EXCLUDE_ON else 'нет'}, мин. стоп {MIN_STOP_PCT:g}%, стоп {STOP_MULT:g} ATR\n"
-        f"Команды: /backtest, /diag, /exp, /exp4h, /status, /help"
+        f"Позиций под наблюдением: {len(POSITIONS)}\n"
+        f"Команды: /open, /pos, /backtest, /diag, /exp, /exp4h, /status, /help"
     )
 
     while True:
@@ -531,10 +537,16 @@ HELP_TEXT = (
     "  stop=2.5 (стоп в ATR), rr=2 (цель в R), minstop=0.6 (мин. стоп, % цены),\n"
     "  maxbars=96, fee=0.02 (комиссия, % за сторону), slip=0.02, trend=0/1, excl=0/1\n"
     "  пример: /exp 90 20 4 stop=2.5 minstop=0.6\n"
-    "/exp4h - тест трендовой стратегии на 4ч/дневном ТФ (по умолчанию 2 года, 30 пар, до 5 лет)\n"
+    "/open ETH long 3200 3050 [tp=3600] [qty=0.5] - взять вашу позицию под наблюдение\n"
+    "  (1R = расстояние от входа до стопа; результат считается в R, при qty ещё и в USDT)\n"
+    "/pos - состояние всех позиций с рекомендацией держать/закрывать\n"
+    "/setstop ETH 3100 - обновить стоп после переноса\n"
+    "/close ETH (или /close all) - убрать позицию из наблюдения\n"
+    "/exp4h - тест трендовой стратегии на 4ч/дневном ТФ (по умолчанию 2 года, 30 пар, до 5 лет, до 100 пар)\n"
     "  параметры: годы пар, затем ch=20 (канал входа, дни) exit=10 stop=3 ema=100 shorts=1/0\n"
     "  fee=0.055 slip=0.05 fund=0.01 (проценты) hold=120 grid=1 (сетка соседних параметров) excl=1/0\n"
-    "  пример: /exp4h 3 30 grid=1\n"
+    "  minvol=10 (мин. суточный объём, млн USDT; снижайте, чтобы взять больше монет)\n"
+    "  пример: /exp4h 3 60 minvol=10 grid=1\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -756,7 +768,7 @@ def run_backtest_job(days, top, min_score, mode="backtest", opts=None):
         BT_LOCK.release()
 
 
-HTF_OPT = {  # ключ: (поле, мин, макс); fee/slip/fund вводятся в процентах
+HTF_OPT = {  # ключ: (поле, мин, макс); fee/slip/fund вводятся в процентах, minvol в млн USDT
     "ch": ("entry_n", 3, 120),
     "exit": ("exit_n", 2, 60),
     "stop": ("stop_mult", 0.5, 10.0),
@@ -765,11 +777,12 @@ HTF_OPT = {  # ключ: (поле, мин, макс); fee/slip/fund вводя�
     "fee": ("fee", 0.0, 0.2),
     "slip": ("slip", 0.0, 0.5),
     "fund": ("fund", -0.1, 0.1),
+    "minvol": ("min_volume", 0.0, 2000.0),
 }
 
 
 def parse_htf_args(args):
-    """'2 30 ch=20 stop=3 shorts=0 grid=1' -> ([2, 30], {...}). ValueError при ошибке."""
+    """'2 60 ch=20 stop=3 shorts=0 grid=1 minvol=10' -> ([2.0, 60.0], {...}). ValueError при ошибке."""
     nums, opts = [], {}
     off = ("0", "off", "нет", "no", "false")
     for x in args:
@@ -781,6 +794,8 @@ def parse_htf_args(args):
                 val = min(max(float(v.replace(",", ".")), lo), hi)
                 if k in ("fee", "slip", "fund"):
                     val /= 100
+                if k == "minvol":
+                    val *= 1e6
                 opts[name] = int(val) if name in ("entry_n", "exit_n", "trend_n", "max_hold_days") else val
             elif k in ("shorts", "grid", "excl"):
                 opts[{"shorts": "shorts", "grid": "grid", "excl": "exclude_on"}[k]] = v.lower() not in off
@@ -812,34 +827,394 @@ def run_htf_job(years, top, opts):
         opts = dict(opts or {})
         exclude_on = opts.pop("exclude_on", EXCLUDE_ON)
         grid = opts.pop("grid", False)
+        min_vol = opts.pop("min_volume", MIN_VOLUME)
         p = bh.default_params(years, top)
         for k, v in opts.items():
             setattr(p, k, v)
         send_telegram(
-            f"⏳ Тест на старших таймфреймах запущен: {years:g} г., топ-{top} пар.\n{bh.params_text(p)}\n"
-            f"Если те же годы/пары уже загружались недавно, данные берутся из памяти, иначе 3-10 минут."
+            f"⏳ Тест на старших таймфреймах запущен: {years:g} г., топ-{top} пар, объём ≥ {min_vol / 1e6:g} млн USDT.\n"
+            f"{bh.params_text(p)}\n"
+            f"Если те же параметры списка уже загружались недавно, данные берутся из памяти, иначе "
+            f"{'10-25' if top > 40 else '3-10'} минут."
         )
-        key = (years, top, exclude_on)
+        key = (years, top, exclude_on, min_vol)
         c = HTF_CACHE.get("v")
         if c and c["key"] == key and time.time() - c["ts"] < 3 * 3600:
-            data, excluded = c["data"], c["excluded"]
+            data, meta = c["data"], c["meta"]
         else:
             ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-            symbols = get_universe(ex, top, MIN_VOLUME, _excluded(exclude_on))
+            symbols = get_universe(ex, top, min_vol, _excluded(exclude_on))
             excluded = list(LAST_EXCLUDED)
             if not symbols:
-                raise RuntimeError("биржа не отдала список пар")
+                raise RuntimeError("биржа не отдала список пар (возможно, слишком высокий порог объёма)")
             data = bh.load_data(ex, symbols, years, progress=send_telegram)
-            HTF_CACHE["v"] = {"key": key, "ts": time.time(), "data": data, "excluded": excluded}
-        if excluded:
-            send_telegram("Исключены из списка как не-крипто (золото, акции, ETF): " + ", ".join(excluded))
-        _send_blocks(bh.run_htf(data, p, grid=grid))
+            meta = {"requested": top, "listed": len(symbols), "loaded": len(data), "min_volume": min_vol,
+                    "missing": [s for s in symbols if s not in data], "excluded": excluded}
+            HTF_CACHE["v"] = {"key": key, "ts": time.time(), "data": data, "meta": meta}
+        _send_blocks(bh.run_htf(data, p, grid=grid, meta=meta))
     except Exception as e:
         log("Ошибка теста старших ТФ:", e)
         traceback.print_exc()
         send_telegram(f"❌ Ошибка: {str(e)[:300]}")
     finally:
         BT_LOCK.release()
+
+
+# ----------------------------- слежение за вашими позициями -----------------------------
+POSITIONS_FILE = os.getenv("POSITIONS_FILE", "positions.json")
+EXIT_CH_DAYS = int(os.getenv("POS_EXIT_DAYS", "10"))   # канал выхода (как в протестированной 4ч-стратегии)
+TREND_EMA_DAYS = int(os.getenv("POS_EMA_DAYS", "100"))  # дневная EMA тренда
+NEAR_STOP_R = 0.3                                      # «близко к стопу», доля риска
+DIGEST_HOUR_UTC = int(os.getenv("POS_DIGEST_HOUR", "7"))  # ежедневная сводка по позициям, час UTC
+POSITIONS = {}
+POS_LOCK = threading.Lock()
+MON_LOCK = threading.Lock()
+MON_EX = None
+CANDLE_CACHE = {}
+STATUS_LABEL = {
+    "hold": ("🟢", "ДЕРЖАТЬ"),
+    "warn": ("🟡", "ВНИМАНИЕ"),
+    "tp": ("🎯", "ЦЕЛЬ ДОСТИГНУТА: рассмотрите фиксацию"),
+    "exit": ("🔴", "ЗАКРЫВАТЬ: сработало правило выхода"),
+    "stop": ("⛔", "ЗАКРЫВАТЬ: цена у стопа"),
+}
+
+
+def pos_save():
+    try:
+        tmp = POSITIONS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(POSITIONS, f, ensure_ascii=False)
+        os.replace(tmp, POSITIONS_FILE)
+    except Exception as e:
+        log("Не удалось сохранить позиции:", e)
+
+
+def pos_load():
+    try:
+        with open(POSITIONS_FILE, encoding="utf-8") as f:
+            POSITIONS.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log("Не удалось прочитать позиции:", e)
+
+
+def norm_symbol(text):
+    t = text.upper().replace(" ", "").split("/")[0]
+    if t.endswith("USDT") and len(t) > 4:
+        t = t[:-4]
+    return f"{t}/USDT:USDT"
+
+
+def get_mon_ex():
+    global MON_EX
+    if MON_EX is None:
+        MON_EX = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
+    return MON_EX
+
+
+def fetch_closed_raw(ex, symbol, tf, limit, ttl=300):
+    """Закрытые свечи (последняя, возможно незакрытая, отбрасывается), с короткой памятью."""
+    key = (symbol, tf)
+    c = CANDLE_CACHE.get(key)
+    if c and time.time() - c[0] < ttl and c[2] >= limit:
+        return c[1]
+    raw = ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
+    df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"]).iloc[:-1].reset_index(drop=True)
+    CANDLE_CACHE[key] = (time.time(), df, limit)
+    return df
+
+
+def daily_trend(ex, symbol):
+    d1 = fetch_closed_raw(ex, symbol, "1d", 260)
+    if len(d1) < 30:
+        return None
+    ema = d1["close"].ewm(span=TREND_EMA_DAYS, adjust=False).mean()
+    return 1 if d1["close"].iloc[-1] > ema.iloc[-1] else -1
+
+
+def evaluate_position(ex, pos):
+    """Оценка позиции по формальным правилам. Возвращает словарь со статусом и причинами."""
+    sym, side = pos["symbol"], pos["side"]
+    price = float(ex.fetch_ticker(sym)["last"])
+    risk = pos["risk_dist"]
+    r_now = side * (price - pos["entry"]) / risk
+    pct = 100 * side * (price - pos["entry"]) / pos["entry"]
+    stop = pos["stop"]
+    status, reasons, advice = "hold", [], []
+    rank = {"hold": 0, "warn": 1, "tp": 2, "exit": 3, "stop": 4}
+
+    def raise_to(new):
+        nonlocal status
+        if rank[new] > rank[status]:
+            status = new
+
+    if (side == 1 and price <= stop) or (side == -1 and price >= stop):
+        raise_to("stop")
+        reasons.append(f"цена ({price:g}) дошла до стопа {stop:g}: закройте позицию, если стоп-ордер не сработал")
+    dist_stop_r = side * (price - stop) / risk
+    if 0 < dist_stop_r < NEAR_STOP_R:
+        raise_to("warn")
+        reasons.append(f"цена близко к стопу: осталось {dist_stop_r:.2f}R до {stop:g}")
+    tp = pos.get("tp")
+    if tp and ((side == 1 and price >= tp) or (side == -1 and price <= tp)):
+        raise_to("tp")
+        reasons.append(f"цена достигла цели {tp:g}")
+
+    trail = None
+    M = EXIT_CH_DAYS * 6
+    d4 = fetch_closed_raw(ex, sym, "4h", min(max(120, M + 10), 1000))
+    if len(d4) > M + 1:
+        last_close = float(d4["close"].iloc[-1])
+        if side == 1:
+            xl = float(d4["low"].iloc[-1 - M:-1].min())
+            trail = float(d4["low"].iloc[-M:].min())
+            if last_close < xl:
+                raise_to("exit")
+                reasons.append(f"4ч свеча закрылась ({last_close:g}) ниже минимума последних {EXIT_CH_DAYS} дн. ({xl:g})")
+            if trail > stop and trail < price:
+                advice.append(f"ориентир для трейлинга: {trail:g} (минимум {EXIT_CH_DAYS} дн.), стоп сейчас {stop:g}")
+        else:
+            xh = float(d4["high"].iloc[-1 - M:-1].max())
+            trail = float(d4["high"].iloc[-M:].max())
+            if last_close > xh:
+                raise_to("exit")
+                reasons.append(f"4ч свеча закрылась ({last_close:g}) выше максимума последних {EXIT_CH_DAYS} дн. ({xh:g})")
+            if trail < stop and trail > price:
+                advice.append(f"ориентир для трейлинга: {trail:g} (максимум {EXIT_CH_DAYS} дн.), стоп сейчас {stop:g}")
+    tr = daily_trend(ex, sym)
+    if tr is not None and tr != side:
+        if pos.get("trend_open") == side:
+            raise_to("warn")
+            reasons.append(f"дневной тренд (цена против EMA{TREND_EMA_DAYS}) развернулся против позиции")
+        else:
+            advice.append("позиция открыта против дневного тренда (так было с самого начала)")
+    if STATE.get("storm"):
+        advice.append("BTC сейчас штормит: возможны сильные движения и проскальзывание")
+    pnl = side * (price - pos["entry"]) * pos["qty"] if pos.get("qty") else None
+    return {"price": price, "r": r_now, "pct": pct, "status": status, "reasons": reasons,
+            "advice": advice, "pnl": pnl, "trail": trail}
+
+
+def format_position(pos, ev, alert=False):
+    icon, label = STATUS_LABEL[ev["status"]]
+    base = pos["symbol"].split("/")[0]
+    side = "LONG" if pos["side"] == 1 else "SHORT"
+    held_h = (time.time() - pos["opened_ts"]) / 3600
+    held = f"{held_h / 24:.1f} дн." if held_h >= 24 else f"{held_h:.1f} ч."
+    pnl = f", {ev['pnl']:+.2f} USDT" if ev.get("pnl") is not None else ""
+    lines = [
+        f"{'🔔 ' if alert else ''}{icon} {base} {side}: {label}",
+        f"Вход {pos['entry']:g} | стоп {pos['stop']:g}" + (f" | цель {pos['tp']:g}" if pos.get("tp") else "")
+        + f" | сейчас {ev['price']:g}",
+        f"Результат: {ev['r']:+.2f}R ({ev['pct']:+.2f}%){pnl} | держите {held}",
+    ]
+    lines += [f"• {x}" for x in ev["reasons"]]
+    lines += [f"→ {x}" for x in ev["advice"]]
+    if ev["status"] == "hold" and not ev["reasons"]:
+        lines.append("Правила выхода не сработали.")
+    if alert:
+        lines.append("Подсказка по формальным правилам (стоп, выход по каналу 4ч, дневной тренд), не совет и не прогноз. "
+                     "Стоп-ордер на бирже должен стоять всегда.")
+    return "\n".join(lines)
+
+
+def handle_alert(pos, ev):
+    """Шлёт сообщение при смене статуса, а при статусах «закрывать» повторяет раз в 2 часа до /close."""
+    prev, now = pos.get("status", "hold"), ev["status"]
+    send = False
+    if now != prev:
+        send = True
+    elif now in ("stop", "exit") and time.time() - pos.get("alert_ts", 0) > 7200:
+        send = True
+    if send:
+        text = format_position(pos, ev, alert=True)
+        if now == "hold" and prev != "hold":
+            text = f"✅ Ситуация по {pos['symbol'].split('/')[0]} нормализовалась.\n" + text
+        send_telegram(text)
+        pos["alert_ts"] = time.time()
+    pos["status"] = now
+    return send
+
+
+def monitor_loop():
+    last_digest = None
+    while True:
+        try:
+            with POS_LOCK:
+                items = list(POSITIONS.values())
+            for pos in items:
+                try:
+                    with MON_LOCK:
+                        ev = evaluate_position(get_mon_ex(), pos)
+                except Exception as e:
+                    log(f"Позиция {pos['symbol']}: ошибка оценки: {str(e)[:100]}")
+                    continue
+                with POS_LOCK:
+                    if pos["symbol"] in POSITIONS:  # могли закрыть за это время
+                        if handle_alert(pos, ev):
+                            pos_save()
+                        elif POSITIONS[pos["symbol"]].get("status") != ev["status"]:
+                            pos_save()
+            g = time.gmtime()
+            day = (g.tm_year, g.tm_yday)
+            if items and g.tm_hour == DIGEST_HOUR_UTC and last_digest != day:
+                last_digest = day
+                send_positions_report("🗓 Ежедневная сводка по позициям")
+        except Exception as e:
+            log("Ошибка мониторинга позиций:", str(e)[:150])
+        time.sleep(60)
+
+
+def send_positions_report(title="📋 Позиции"):
+    with POS_LOCK:
+        items = list(POSITIONS.values())
+    if not items:
+        send_telegram("Нет позиций под наблюдением. Добавить: /open ETH long 3200 3050")
+        return
+    blocks = [f"{title}: {len(items)}"]
+    restore = []
+    for pos in items:
+        try:
+            with MON_LOCK:
+                ev = evaluate_position(get_mon_ex(), pos)
+            blocks.append(format_position(pos, ev))
+        except Exception as e:
+            blocks.append(f"{pos['symbol']}: не удалось оценить ({str(e)[:80]})")
+        base = pos["symbol"].split("/")[0]
+        restore.append(f"/open {base} {'long' if pos['side'] == 1 else 'short'} {pos['entry']:g} {pos['stop']:g}"
+                       + (f" tp={pos['tp']:g}" if pos.get("tp") else "") + (f" qty={pos['qty']:g}" if pos.get("qty") else "")
+                       + f" risk={pos['risk_dist']:g}")
+    blocks.append("Если сервис перезапустится и список обнулится (на Render файлы не сохраняются между деплоями), "
+                  "повторите команды:\n" + "\n".join(restore))
+    _send_blocks(blocks)
+
+
+def _parse_side(x):
+    x = x.lower()
+    if x in ("long", "лонг", "l", "buy", "лонг."):
+        return 1
+    if x in ("short", "шорт", "s", "sell"):
+        return -1
+    raise ValueError("направление: long или short")
+
+
+def cmd_open(args):
+    usage = ("Формат: /open ETH long 3200 3050 [tp=3600] [qty=0.5]\n"
+             "(монета, long/short, цена входа, стоп; tp - цель, qty - объём в монетах для расчёта USDT)")
+    try:
+        if len(args) < 4:
+            raise ValueError("мало параметров")
+        sym = norm_symbol(args[0])
+        side = _parse_side(args[1])
+        entry, stop = float(args[2].replace(",", ".")), float(args[3].replace(",", "."))
+        tp = qty = risk_override = None
+        for x in args[4:]:
+            k, _, v = x.partition("=")
+            if k.lower() == "tp":
+                tp = float(v.replace(",", "."))
+            elif k.lower() == "risk":  # исходный размер 1R в цене (для восстановления после перезапуска)
+                risk_override = float(v.replace(",", "."))
+            elif k.lower() == "qty":
+                qty = float(v.replace(",", "."))
+            else:
+                raise ValueError(f"неизвестный параметр {k}")
+        if entry <= 0 or stop <= 0:
+            raise ValueError("цены должны быть положительными")
+        if (side == 1 and stop >= entry) or (side == -1 and stop <= entry):
+            raise ValueError("для long стоп должен быть ниже входа, для short выше")
+        if tp is not None and ((side == 1 and tp <= entry) or (side == -1 and tp >= entry)):
+            raise ValueError("цель должна быть в сторону прибыли")
+    except ValueError as e:
+        send_telegram(f"❌ {e}\n{usage}")
+        return
+    try:
+        with MON_LOCK:
+            ex = get_mon_ex()
+            if not ex.markets:
+                ex.load_markets()
+            if sym not in ex.markets:
+                send_telegram(f"❌ Не нашёл {sym.split('/')[0]} среди USDT-перпетуалов {EXCHANGE}. Пример: /open ETH long 3200 3050")
+                return
+            trend_open = daily_trend(ex, sym)
+    except Exception as e:
+        send_telegram(f"❌ Не удалось связаться с биржей: {str(e)[:150]}")
+        return
+    with POS_LOCK:
+        if len(POSITIONS) >= 20 and sym not in POSITIONS:
+            send_telegram("❌ Не больше 20 позиций под наблюдением.")
+            return
+        POSITIONS[sym] = {
+            "symbol": sym, "side": side, "entry": entry, "stop": stop,
+            "risk_dist": risk_override if risk_override and risk_override > 0 else abs(entry - stop),
+            "tp": tp, "qty": qty, "opened_ts": time.time(), "trend_open": trend_open,
+            "status": "hold", "alert_ts": 0,
+        }
+        pos = POSITIONS[sym]
+        pos_save()
+    send_telegram(
+        f"📌 Слежу за {sym.split('/')[0]} {'LONG' if side == 1 else 'SHORT'}: вход {entry:g}, стоп {stop:g} "
+        f"(1R = {100 * abs(entry - stop) / entry:.2f}% цены). Проверяю цену каждую минуту, правила выхода по 4ч и "
+        f"дневному графику тоже. Присылаю сообщение при смене статуса.\n"
+        f"Важно: реальный стоп-ордер на бирже должен стоять всегда, бот только подсказывает."
+    )
+    try:
+        with MON_LOCK:
+            ev = evaluate_position(get_mon_ex(), pos)
+        with POS_LOCK:
+            pos["status"] = ev["status"]
+            pos_save()
+        send_telegram(format_position(pos, ev))
+    except Exception as e:
+        log("оценка после /open:", e)
+
+
+def cmd_setstop(args):
+    try:
+        sym = norm_symbol(args[0])
+        new = float(args[1].replace(",", "."))
+    except (IndexError, ValueError):
+        send_telegram("Формат: /setstop ETH 3100 (новый стоп после переноса)")
+        return
+    with POS_LOCK:
+        pos = POSITIONS.get(sym)
+        if not pos:
+            send_telegram(f"Позиции {sym.split('/')[0]} нет под наблюдением.")
+            return
+        pos["stop"], pos["status"], pos["alert_ts"] = new, "hold", 0
+        pos_save()
+    send_telegram(f"Стоп по {sym.split('/')[0]} обновлён: {new:g}. Не забудьте изменить стоп-ордер на бирже.")
+
+
+def cmd_close(args):
+    if not args:
+        send_telegram("Формат: /close ETH или /close all")
+        return
+    if args[0].lower() == "all":
+        with POS_LOCK:
+            n = len(POSITIONS)
+            POSITIONS.clear()
+            pos_save()
+        send_telegram(f"Все позиции ({n}) убраны из наблюдения.")
+        return
+    sym = norm_symbol(args[0])
+    with POS_LOCK:
+        pos = POSITIONS.get(sym)
+    if not pos:
+        send_telegram(f"Позиции {sym.split('/')[0]} нет под наблюдением.")
+        return
+    tail = ""
+    try:
+        with MON_LOCK:
+            ev = evaluate_position(get_mon_ex(), pos)
+        tail = f" Последняя оценка: {ev['r']:+.2f}R ({ev['pct']:+.2f}%) по цене {ev['price']:g}."
+    except Exception:
+        pass
+    with POS_LOCK:
+        POSITIONS.pop(sym, None)
+        pos_save()
+    send_telegram(f"Позиция {sym.split('/')[0]} убрана из наблюдения.{tail}")
 
 
 def handle_command(text):
@@ -867,8 +1242,16 @@ def handle_command(text):
             send_telegram(f"Не понял параметры ({e}).\n" + HELP_TEXT)
             return
         years = min(max(nums[0], 1.0), 5.0) if len(nums) > 0 else 2.0
-        top = int(min(max(nums[1], 5), 30)) if len(nums) > 1 else 30
+        top = int(min(max(nums[1], 5), 100)) if len(nums) > 1 else 30
         threading.Thread(target=run_htf_job, args=(years, top, opts), daemon=True).start()
+    elif cmd == "/open":
+        threading.Thread(target=cmd_open, args=(args,), daemon=True).start()
+    elif cmd == "/setstop":
+        threading.Thread(target=cmd_setstop, args=(args,), daemon=True).start()
+    elif cmd == "/close":
+        threading.Thread(target=cmd_close, args=(args,), daemon=True).start()
+    elif cmd == "/pos":
+        threading.Thread(target=send_positions_report, daemon=True).start()
     elif cmd in ("/backtest", "/diag", "/exp"):
         try:
             nums, opts = parse_cmd_args(args)
@@ -896,6 +1279,10 @@ def telegram_commands_loop():
                 {"command": "diag", "description": "Диагностика стратегии"},
                 {"command": "exp", "description": "Эксперимент с параметрами"},
                 {"command": "exp4h", "description": "Тест на старших таймфреймах"},
+                {"command": "open", "description": "Взять позицию под наблюдение"},
+                {"command": "pos", "description": "Мои позиции: держать или закрывать"},
+                {"command": "setstop", "description": "Обновить стоп позиции"},
+                {"command": "close", "description": "Убрать позицию из наблюдения"},
                 {"command": "status", "description": "Состояние сканера"},
                 {"command": "help", "description": "Справка"},
             ]},
@@ -967,6 +1354,8 @@ def start_http():
 if __name__ == "__main__":
     if not TG_TOKEN or not TG_CHAT:
         log("ВНИМАНИЕ: не заданы TG_TOKEN и/или TG_CHAT, уведомления в Telegram не будут отправляться")
+    pos_load()  # позиции читаем до запуска потоков, чтобы стартовое сообщение показало верное число
     threading.Thread(target=scanner_loop, daemon=True).start()
     threading.Thread(target=telegram_commands_loop, daemon=True).start()
+    threading.Thread(target=monitor_loop, daemon=True).start()
     start_http()  # держит процесс живым и отвечает на проверки Render / пингеры

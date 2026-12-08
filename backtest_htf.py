@@ -238,7 +238,7 @@ def concurrency(df):
 
 
 # ----------------------------- отчёт -----------------------------
-def run_htf(data, p, grid=False):
+def run_htf(data, p, grid=False, meta=None):
     """Возвращает список текстовых блоков для вывода."""
     if not data:
         return ["Нет данных для теста."]
@@ -251,7 +251,8 @@ def run_htf(data, p, grid=False):
     out = [
         f"📈 Старший таймфрейм (4ч вход, дневной тренд)\n{params_text(p)}\n"
         f"Период {span[0]} … {span[1]}, монет {len(data)}, сделок {len(df)}.\n"
-        f"IS = первые 2/3 периода, OOS = последняя треть. ±SE посчитана по месяцам (честнее обычной)."
+        + (meta_text(meta, len(data)) + "\n" if meta else "")
+        + "IS = первые 2/3 периода, OOS = последняя треть. ±SE посчитана по месяцам (честнее обычной)."
     ]
 
     out.append(
@@ -298,6 +299,11 @@ def run_htf(data, p, grid=False):
         f"Они коррелированы (в обвале все лонги падают вместе), поэтому риск 1R на каждую складывается."
     )
 
+    if len(data) > 10:
+        out.append(liquidity_groups(data, p))
+    else:
+        out.append("5) ПО ГРУППАМ ЛИКВИДНОСТИ: монет не больше 10. Для разбивки запустите, например, /exp4h 3 60 minvol=10.")
+
     # критерии
     r_oos = oos["r"].values
     m_o = r_oos.mean() if len(r_oos) else float("nan")
@@ -316,7 +322,7 @@ def run_htf(data, p, grid=False):
     if pos_share < 0.55:
         fails.append(f"прибыльных кварталов {100 * pos_share:.0f}% < 55%")
     out.append(
-        "5) КРИТЕРИИ (OOS)\n"
+        "6) КРИТЕРИИ (OOS)\n"
         + ("✅ Все критерии пройдены. Это повод для проверки на других монетах и периодах и форвард-теста без денег, "
            "а не для торговли." if not fails else "❌ Не пройдено: " + "; ".join(fails))
         + "\n\nОграничения: список монет по текущему объёму (смещение выжившего приукрашивает лонги), фандинг "
@@ -326,6 +332,54 @@ def run_htf(data, p, grid=False):
     if grid:
         out.append(run_grid(data, p))
     return out
+
+
+def meta_text(meta, loaded):
+    if not meta:
+        return ""
+    parts = [
+        f"Запрошено топ-{meta['requested']}; прошло фильтр объёма (≥{meta['min_volume'] / 1e6:g} млн USDT за сутки): "
+        f"{meta['listed']}; загружено с историей: {loaded}."
+    ]
+    if meta.get("missing"):
+        names = [x.split("/")[0] for x in meta["missing"]]
+        parts.append("Без данных или с короткой историей: " + ", ".join(names[:15]) + ("…" if len(names) > 15 else ""))
+    if meta.get("excluded"):
+        parts.append("Исключены как не-крипто: " + ", ".join(meta["excluded"]))
+    if meta["listed"] < meta["requested"]:
+        parts.append("Пар меньше запрошенного из-за порога объёма: снизьте его параметром minvol=10 (млн USDT).")
+    return "\n".join(parts)
+
+
+def liquidity_groups(data, p):
+    """Результат по группам ликвидности (порядок монет в data = по убыванию объёма).
+    Для менее ликвидных групп дополнительно стресс проскальзывания: x2 для 11-30 и x4 для 31-100."""
+    syms = list(data)
+    groups = [("топ 1-10", 0, 10, 1.0), ("11-30", 10, 30, 2.0), ("31-100", 30, 100, 4.0)]
+    lines = ["5) ПО ГРУППАМ ЛИКВИДНОСТИ (крупные монеты против мелких)"]
+    for name, lo, hi, mult in groups:
+        sub = {s: data[s] for s in syms[lo:hi]}
+        if not sub:
+            continue
+        df, s0, s1 = run_all(sub, p)
+        if df.empty:
+            lines.append(f"{name} ({len(sub)} монет): сделок нет")
+            continue
+        sp = s0 + 0.67 * (s1 - s0)
+        oo = df[df.entry_ts >= sp]
+        text = (f"{name} ({len(sub)} монет): n={len(df)}, ср.R {df['r'].mean():+.3f}±{cluster_se(df):.3f}, "
+                f"OOS {oo['r'].mean():+.3f} (n={len(oo)})" if len(oo) else
+                f"{name} ({len(sub)} монет): n={len(df)}, ср.R {df['r'].mean():+.3f}±{cluster_se(df):.3f}, OOS нет сделок")
+        if mult > 1:
+            q = copy.copy(p)
+            q.slip = p.slip * mult
+            d2, _, _ = run_all(sub, q)
+            if not d2.empty:
+                text += f"\n   со стрессом проскальзывания x{mult:g} ({q.slip * 100:.2f}%): ср.R {d2['r'].mean():+.3f}"
+        lines.append(text)
+    lines.append("Если преимущество есть только в мелких группах, где проскальзывание реально выше модельного, "
+                 "оно скорее всего недостижимо на практике. Монеты упорядочены по ТЕКУЩЕМУ объёму (смещение выжившего остаётся).")
+    return "\n".join(lines)
 
 
 def run_grid(data, p):
@@ -355,7 +409,7 @@ def run_grid(data, p):
         rows_oos.append(f"вход {ch:>2} дн.: " + " | ".join(ro))
     hdr = "стоп " + " | ".join(f"{s:g} ATR" for s in stops)
     return (
-        "6) СЕТКА СОСЕДНИХ ПАРАМЕТРОВ: ср.R (число сделок), выход по каналу и прочее как выше\n"
+        "7) СЕТКА СОСЕДНИХ ПАРАМЕТРОВ: ср.R (число сделок), выход по каналу и прочее как выше\n"
         f"Весь период [{hdr}]\n" + "\n".join(rows_all) + f"\nТолько OOS [{hdr}]\n" + "\n".join(rows_oos)
         + f"\nПоложительных ячеек на OOS: {pos_oos} из 9. Если прибыльна одна-две ячейки, это подгонка; "
           "параметры не выбирайте по таблице, она нужна только для проверки плато."
