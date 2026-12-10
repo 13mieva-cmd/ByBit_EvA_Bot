@@ -30,6 +30,13 @@ inflow_scanner_v3_render.py
   POS_EXIT_DAYS    канал выхода для подсказок по позициям, дней   (по умолчанию 10)
   POS_EMA_DAYS     дневная EMA тренда для подсказок, дней         (по умолчанию 100)
   POS_DIGEST_HOUR  час UTC ежедневной сводки по позициям          (по умолчанию 7)
+  SCAN_TOP         сколько монет «в игре» сканировать максимум          (по умолчанию 300)
+  SCAN_MIN_VOLUME  мин. суточный оборот монеты для скана, USDT          (по умолчанию 5000000)
+  MIN_DAY_RANGE    монета «в игре»: диапазон за 24ч не меньше, %; 0=выкл (по умолчанию 2.0)
+  DAY_FILTER       1 = лонг только если монета не в минусе с 00:00 UTC, шорт только если не в плюсе (по умолчанию 1)
+  DAY_LONG_MIN / DAY_SHORT_MAX  пороги этого фильтра, %                (по умолчанию 0 и 0)
+  MAX_PER_SCAN / MAX_SAME_DIR   не больше сигналов за скан / в одну сторону (по умолчанию 5 и 3)
+  SCAN_TIME_BUDGET лимит времени одного скана, секунд                  (по умолчанию 780)
   PORT             Render задаёт сам
 
 Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
@@ -39,6 +46,7 @@ inflow_scanner_v3_render.py
 """
 import json
 import os
+import secrets
 import threading
 import time
 import traceback
@@ -81,6 +89,17 @@ LAST_EXCLUDED = []  # какие активы были исключены при
 DATA_CACHE = {}  # данные последнего бэктеста, чтобы повторные /exp шли быстро
 TREND_SETUPS = ("Откат к EMA20", "Пробой диапазона")  # трендовые сетапы: блокируются во флэте
 OI_SETUPS = ("Пробой диапазона", "Пробой после сжатия")  # пробои: нужен рост OI
+# Дневной контекст монеты и «монета в игре»
+DAY_FILTER = os.getenv("DAY_FILTER", "1").strip() == "1"       # лонг только у растущих сегодня монет, шорт у падающих
+DAY_LONG_MIN = float(os.getenv("DAY_LONG_MIN", "0"))           # лонг, если изменение с 00:00 UTC не ниже, %
+DAY_SHORT_MAX = float(os.getenv("DAY_SHORT_MAX", "0"))         # шорт, если изменение не выше, %
+MIN_DAY_RANGE = float(os.getenv("MIN_DAY_RANGE", "2.0"))       # монета «в игре»: диапазон 24ч не меньше, % (0 = выкл)
+SCAN_TOP = int(os.getenv("SCAN_TOP", "300"))                   # сколько монет «в игре» сканировать максимум
+SCAN_MIN_VOLUME = float(os.getenv("SCAN_MIN_VOLUME", "5000000"))  # мин. суточный оборот для скана, USDT
+MAX_PER_SCAN = int(os.getenv("MAX_PER_SCAN", "5"))             # не больше сигналов за один скан
+MAX_SAME_DIR = int(os.getenv("MAX_SAME_DIR", "3"))             # не больше сигналов в одну сторону за скан
+SCAN_TIME_BUDGET = int(os.getenv("SCAN_TIME_BUDGET", "780"))   # лимит времени одного скана, секунд
+DF_CACHE = {}  # часовые свечи на текущий час, чтобы не перезапрашивать каждые 15 минут
 
 STATE = {
     "started": time.time(),
@@ -97,17 +116,19 @@ def log(*a):
 
 
 # ----------------------------- Telegram -----------------------------
-def send_telegram(text):
+def send_telegram(text, buttons=None):
+    """buttons: список рядов [(подпись, callback_data), ...] - кнопки под сообщением."""
     if not TG_TOKEN or not TG_CHAT:
         log("TG_TOKEN/TG_CHAT не заданы, сообщение не отправлено:\n" + text)
         return False
+    data = {"chat_id": TG_CHAT, "text": text[:4000]}
+    if buttons:
+        data["reply_markup"] = json.dumps(
+            {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+        )
     for attempt in range(3):
         try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                data={"chat_id": TG_CHAT, "text": text[:4000]},
-                timeout=15,
-            )
+            r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data=data, timeout=15)
             if r.status_code == 200:
                 return True
             log("Telegram ответ:", r.status_code, r.text[:200])
@@ -172,15 +193,34 @@ def add_indicators(df):
     # коэффициент эффективности Кауфмана: 1 = чистый тренд, 0 = шум/флэт
     path = df["close"].diff().abs().rolling(20).sum()
     df["er"] = (df["close"] - df["close"].shift(20)).abs() / path.replace(0, np.nan)
+    # дневной контекст (для 15м): изменение с 00:00 UTC, за 24ч и диапазон 24ч
+    day = df["ts"] // 86_400_000
+    day_open = df.groupby(day)["open"].transform("first")
+    df["day_chg"] = (df["close"] / day_open - 1) * 100
+    df["chg24"] = (df["close"] / df["close"].shift(96) - 1) * 100
+    hour = (df["ts"] // 3_600_000) % 24
+    # в первые 2 часа суток изменение «с начала дня» шумное, берём изменение за 24ч
+    df["day_ref"] = np.where(hour >= 2, df["day_chg"], df["chg24"])
+    df["range24"] = (df["high"].rolling(96).max() - df["low"].rolling(96).min()) / df["close"] * 100
     return df
 
 
 # ----------------------------- данные -----------------------------
 def fetch_df(ex, symbol, tf, limit=300):
+    hour = int(time.time() // 3600)
+    if tf == "1h":  # часовые свечи меняются раз в час, повторно не запрашиваем
+        c = DF_CACHE.get(symbol)
+        if c and c[0] == hour:
+            return c[1]
     raw = ex.fetch_ohlcv(symbol, timeframe=tf, limit=limit)
     df = pd.DataFrame(raw, columns=["ts", "open", "high", "low", "close", "volume"])
     df = df.iloc[:-1]  # убираем незакрытую свечу (нет look-ahead)
-    return add_indicators(df).dropna().reset_index(drop=True)
+    df = add_indicators(df).dropna().reset_index(drop=True)
+    if tf == "1h":
+        if len(DF_CACHE) > 1500:
+            DF_CACHE.clear()
+        DF_CACHE[symbol] = (hour, df)
+    return df
 
 
 def get_universe(ex, top_n, min_volume, exclude=None):
@@ -268,12 +308,23 @@ def htf_trend(df):
 
 
 # ----------------------------- сигналы -----------------------------
-def check_signals(df15, trend1h, btc_trend, side, require_trend=None):
+def check_signals(df15, trend1h, btc_trend, side, require_trend=None, require_day=None, min_range=None):
     if require_trend is None:
         require_trend = REQUIRE_TREND
+    if require_day is None:
+        require_day = DAY_FILTER
+    if min_range is None:
+        min_range = MIN_DAY_RANGE
     if require_trend and trend1h != side:
         return []  # против тренда 1ч или без тренда не торгуем
     r = df15.iloc[-1]
+    if require_day:  # монету сливают сегодня: лонга нет, даже если на малых ТФ рисуется отскок (и наоборот)
+        if side == 1 and r.day_ref < DAY_LONG_MIN:
+            return []
+        if side == -1 and r.day_ref > DAY_SHORT_MAX:
+            return []
+    if min_range > 0 and r.range24 < min_range:
+        return []  # монета стоит на месте, не «в игре»
     prev = df15.iloc[-4:-1]
     out = []
     vol_ratio = r.volume / r.vol_ma if r.vol_ma else 0
@@ -335,6 +386,9 @@ def build_signal(symbol, side, name, score, why, r, reg):
         "tp2": entry + side * 3 * stop_dist,
         "qty": (BALANCE * RISK_PCT / 100) / stop_dist,
         "ts": int(r.ts),
+        "rvol": float(r.volume / r.vol_ma) if r.vol_ma else 0.0,
+        "day_ref": float(r.day_ref),
+        "range24": float(r.range24),
     }
 
 
@@ -368,6 +422,7 @@ def fmt(sig):
         f"Стратегия: {sig['strategy']}\n"
         f"Причины: {sig['why']}\n"
         f"{info_line(sig)}\n"
+        f"Сегодня: {sig['day_ref']:+.1f}% | диапазон 24ч {sig['range24']:.1f}% | объём x{sig['rvol']:.1f}\n"
         f"Вход ~ {sig['entry']:.6g}\n"
         f"Стоп: {sig['stop']:.6g}\n"
         f"Цели: {sig['tp1']:.6g} (2R) | {sig['tp2']:.6g} (3R)\n"
@@ -377,7 +432,35 @@ def fmt(sig):
 
 
 # ----------------------------- сканирование -----------------------------
-def scan_once(ex, symbols, seen):
+def get_scan_universe(ex):
+    """Динамический список «монет в игре»: все USDT-перпетуалы с достаточным оборотом и заметным
+    диапазоном за 24ч (стоящие на месте не сканируем). Обновляется на каждом скане одним запросом."""
+    ex.load_markets()
+    tickers = ex.fetch_tickers()
+    exclude = _excluded(EXCLUDE_ON)
+    total = vol_ok = 0
+    rows = []
+    for sym, t in tickers.items():
+        m = ex.markets.get(sym)
+        if not m or not m.get("swap") or m.get("quote") != "USDT" or not m.get("active", True):
+            continue
+        if str(m.get("base", "")).upper() in exclude:
+            continue
+        total += 1
+        vol = t.get("quoteVolume") or 0
+        if vol < SCAN_MIN_VOLUME:
+            continue
+        vol_ok += 1
+        hi, lo, last = t.get("high"), t.get("low"), t.get("last")
+        if MIN_DAY_RANGE > 0 and hi and lo and last and last > 0 and (hi - lo) / last * 100 < MIN_DAY_RANGE:
+            continue  # монета стоит на месте
+        rows.append((sym, vol))
+    rows.sort(key=lambda x: -x[1])
+    symbols = [s for s, _ in rows[:SCAN_TOP]]
+    return symbols, {"all": total, "volume": vol_ok, "in_play": len(symbols)}
+
+
+def scan_once(ex, symbols, seen, deadline=None):
     try:
         btc_trend = htf_trend(fetch_df(ex, BTC_SYMBOL, "1h"))
     except Exception as e:
@@ -403,8 +486,12 @@ def scan_once(ex, symbols, seen):
             log(f"Шторм BTC x{ratio:.1f}: скан пропущен")
             return [], 0
 
-    found, errors = [], 0
+    found, errors, scanned = [], 0, 0
     for sym in symbols:
+        if deadline and time.time() > deadline:
+            log(f"Лимит времени скана: проверено {scanned} из {len(symbols)}")
+            break
+        scanned += 1
         try:
             df1h = fetch_df(ex, sym, "1h")
             df15 = fetch_df(ex, sym, "15m")
@@ -426,7 +513,8 @@ def scan_once(ex, symbols, seen):
                     continue
                 seen.add(key)
                 found.append(build_signal(sym, side, name, score, why, r, reg))
-    found.sort(key=lambda s: s["score"], reverse=True)
+    STATE["scanned"] = scanned
+    found.sort(key=lambda s: (s["score"], s["rvol"]), reverse=True)  # сильнее и активнее первыми
     found = enrich_and_filter(ex, found)
     found = apply_cooldown(found)
     return found, errors
@@ -441,15 +529,21 @@ def btc_storm_ratio(df15):
 
 
 def apply_cooldown(found):
-    """Одна монета - одно направление в течение COOLDOWN_HOURS. Остальные сигналы по ней подавляются."""
+    """Одна монета - одно направление в течение COOLDOWN_HOURS, не больше MAX_PER_SCAN сигналов
+    за скан и MAX_SAME_DIR в одну сторону (в сильном движении BTC альты дают одинаковые сигналы)."""
     out, now = [], time.time()
-    for s in found:  # found уже отсортирован по баллу, побеждает самый сильный
+    n_dir = {1: 0, -1: 0}
+    for s in found:  # found уже отсортирован, побеждает самый сильный
         prev = LAST_SIGNAL.get(s["symbol"])
         if prev and now - prev[1] < COOLDOWN_HOURS * 3600:
             kind = "противоположный" if prev[0] != s["dir"] else "повторный"
             log(f"Сигнал {s['symbol']} {s['side']} подавлен ({kind}, пауза {COOLDOWN_HOURS:g}ч)")
             continue
+        if len(out) >= MAX_PER_SCAN or n_dir[s["dir"]] >= MAX_SAME_DIR:
+            log(f"Сигнал {s['symbol']} {s['side']} не отправлен: лимит {MAX_PER_SCAN} за скан / {MAX_SAME_DIR} в одну сторону")
+            continue
         LAST_SIGNAL[s["symbol"]] = (s["dir"], now)
+        n_dir[s["dir"]] += 1
         out.append(s)
     return out
 
@@ -458,18 +552,37 @@ def seconds_to_next_close(period=900, delay=8):
     return period - (time.time() % period) + delay
 
 
+# ----------------------------- сигналы с кнопками -----------------------------
+SIGNALS = {}  # id сигнала -> данные, чтобы кнопка «Открыл» знала вход и стоп
+
+
+def register_signal(s):
+    sid = secrets.token_hex(3)
+    SIGNALS[sid] = dict(s, created=time.time())
+    if len(SIGNALS) > 400:
+        for k in sorted(SIGNALS, key=lambda k: SIGNALS[k]["created"])[:100]:
+            SIGNALS.pop(k, None)
+    return sid
+
+
+def signal_buttons(sid):
+    return [[("✅ Открыл", f"o|{sid}"), ("🚫 Пропустить", f"x|{sid}")]]
+
+
 def scanner_loop():
     ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
-    symbols, universe_ts = [], 0
     seen = set()
     last_heartbeat = time.time()
     last_alert = 0
     send_telegram(
-        f"✅ inflow_scanner_v3 запущен\nБиржа: {EXCHANGE} | Пар: до {TOP_N} | Мин. балл: {MIN_SCORE}\n"
-        f"Таймфреймы: тренд 1ч, вход 15м. Сигналы будут приходить сюда.\n"
+        f"✅ inflow_scanner_v3 запущен\nБиржа: {EXCHANGE} | сканирую «монеты в игре» (до {SCAN_TOP}, оборот ≥ "
+        f"{SCAN_MIN_VOLUME / 1e6:g} млн USDT, диапазон 24ч ≥ {MIN_DAY_RANGE:g}%) | Мин. балл: {MIN_SCORE}\n"
+        f"Таймфреймы: тренд 1ч, вход 15м. Под каждым сигналом кнопки: «Открыл» (слежу за позицией) и «Пропустить».\n"
         f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
         f"OI {'ВКЛ' if USE_OI else 'выкл'} (контекст показывается всегда)\n"
-        f"Правила: только по тренду 1ч {'ДА' if REQUIRE_TREND else 'нет'}, пауза по монете {COOLDOWN_HOURS:g}ч, "
+        f"Правила: только по тренду 1ч {'ДА' if REQUIRE_TREND else 'нет'}; по дню: лонг только если монета "
+        f"≥ {DAY_LONG_MIN:g}% с 00:00 UTC, шорт только если ≤ {DAY_SHORT_MAX:g}% ({'ВКЛ' if DAY_FILTER else 'выкл'}); "
+        f"пауза по монете {COOLDOWN_HOURS:g}ч; не больше {MAX_PER_SCAN} сигналов за скан и {MAX_SAME_DIR} в одну сторону; "
         f"фильтр шторма BTC {'x' + format(STORM_MULT, 'g') if STORM_MULT > 0 else 'выкл'}\n"
         f"Не-крипто активы исключены: {'да' if EXCLUDE_ON else 'нет'}, мин. стоп {MIN_STOP_PCT:g}%, стоп {STOP_MULT:g} ATR\n"
         f"Позиций под наблюдением: {len(POSITIONS)}\n"
@@ -477,26 +590,27 @@ def scanner_loop():
     )
 
     while True:
+        started = time.time()
         try:
-            if not symbols or time.time() - universe_ts > 6 * 3600:
-                symbols = get_universe(ex, TOP_N, MIN_VOLUME)
-                universe_ts = time.time()
-                STATE["pairs"] = len(symbols)
-                log(f"Список пар обновлён: {len(symbols)}")
-                if not symbols:
-                    raise RuntimeError("Список пар пуст (биржа не отдала данные)")
+            symbols, ustats = get_scan_universe(ex)
+            STATE["pairs"] = len(symbols)
+            STATE["universe"] = ustats
+            if not symbols:
+                raise RuntimeError("Нет монет «в игре» (биржа не отдала данные или фильтры слишком строгие)")
 
-            signals, errors = scan_once(ex, symbols, seen)
+            signals, errors = scan_once(ex, symbols, seen, deadline=started + SCAN_TIME_BUDGET)
             STATE["scans"] += 1
             STATE["last_scan"] = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-            log(f"Скан #{STATE['scans']}: сигналов {len(signals)}, ошибок данных {errors}/{len(symbols)}")
+            log(f"Скан #{STATE['scans']}: в игре {len(symbols)} из {ustats['all']}, проверено {STATE.get('scanned', 0)}, "
+                f"{time.time() - started:.0f} с, сигналов {len(signals)}, ошибок данных {errors}")
 
             for s in signals:
-                if send_telegram(fmt(s)):
+                sid = register_signal(s)
+                if send_telegram(fmt(s), buttons=signal_buttons(sid)):
                     STATE["signals_sent"] += 1
                 time.sleep(0.5)
 
-            if errors > len(symbols) * 0.5 and time.time() - last_alert > 3600:
+            if errors > max(len(symbols), 1) * 0.5 and time.time() - last_alert > 3600:
                 send_telegram(
                     f"⚠️ Сканер не получает данные по {errors} из {len(symbols)} пар.\n"
                     f"Последняя ошибка: {STATE['last_error']}\n"
@@ -507,11 +621,11 @@ def scanner_loop():
             if HEARTBEAT_HOURS > 0 and time.time() - last_heartbeat > HEARTBEAT_HOURS * 3600:
                 send_telegram(
                     f"💓 Сканер работает. Сканов: {STATE['scans']}, сигналов отправлено: {STATE['signals_sent']}, "
-                    f"пар: {STATE['pairs']}. Последний скан: {STATE['last_scan']}"
+                    f"монет в игре: {len(symbols)} из {ustats['all']}. Последний скан: {STATE['last_scan']}"
                 )
                 last_heartbeat = time.time()
 
-            if len(seen) > 5000:
+            if len(seen) > 20000:
                 seen.clear()
         except Exception as e:
             STATE["last_error"] = str(e)[:300]
@@ -520,7 +634,6 @@ def scanner_loop():
             if time.time() - last_alert > 3600:
                 send_telegram(f"⚠️ Ошибка сканера: {str(e)[:300]}\nПробую снова на следующей свече.")
                 last_alert = time.time()
-            symbols = []  # заставим обновить список пар
 
         time.sleep(seconds_to_next_close())
 
@@ -535,7 +648,8 @@ HELP_TEXT = (
     "/exp - быстрый эксперимент: база и +режим рынка, с проверкой критериев OOS\n"
     "Параметры для /backtest /diag /exp: дни пар балл, затем через пробел:\n"
     "  stop=2.5 (стоп в ATR), rr=2 (цель в R), minstop=0.6 (мин. стоп, % цены),\n"
-    "  maxbars=96, fee=0.02 (комиссия, % за сторону), slip=0.02, trend=0/1, excl=0/1\n"
+    "  maxbars=96, fee=0.02 (комиссия, % за сторону), slip=0.02, trend=0/1, excl=0/1,\n"
+    "  day=0/1 (фильтр: лонг только у растущих сегодня монет), range=2 (мин. диапазон 24ч, % - монета «в игре»)\n"
     "  пример: /exp 90 20 4 stop=2.5 minstop=0.6\n"
     "/open ETH long 3200 3050 [tp=3600] [qty=0.5] - взять вашу позицию под наблюдение\n"
     "  (1R = расстояние от входа до стопа; результат считается в R, при qty ещё и в USDT)\n"
@@ -547,6 +661,7 @@ HELP_TEXT = (
     "  fee=0.055 slip=0.05 fund=0.01 (проценты) hold=120 grid=1 (сетка соседних параметров) excl=1/0\n"
     "  minvol=10 (мин. суточный объём, млн USDT; снижайте, чтобы взять больше монет)\n"
     "  пример: /exp4h 3 60 minvol=10 grid=1\n"
+    "Под сигналами и уведомлениями по позициям есть кнопки: ✅ Открыл / 🚫 Пропустить, 🔒 Закрыл / 🔕 Тишина 4ч.\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -638,7 +753,7 @@ def _bt_namespace(days, top, min_score, opts=None):
     ns = argparse.Namespace(
         days=days, min_score=min_score, rr=2.0, max_bars=96, fee=0.00055, slip=0.0002,
         fund_thr=FUND_THR, top=top, stop_mult=STOP_MULT, min_stop_pct=MIN_STOP_PCT,
-        require_trend=REQUIRE_TREND, one_position=True,
+        require_trend=REQUIRE_TREND, one_position=True, require_day=DAY_FILTER, min_range=MIN_DAY_RANGE,
     )
     for k, v in (opts or {}).items():
         setattr(ns, k, v)
@@ -649,7 +764,9 @@ def _params_text(a):
     return (
         f"Параметры: стоп {a.stop_mult:g} ATR, цель {a.rr:g}R, мин. стоп {a.min_stop_pct:g}%, "
         f"комиссия {a.fee * 100:.3f}%/сторону, проскальзывание {a.slip * 100:.3f}%/сторону, "
-        f"тренд 1ч {'обязателен' if a.require_trend else 'не обязателен'}, макс. {a.max_bars} свечей в сделке"
+        f"тренд 1ч {'обязателен' if a.require_trend else 'не обязателен'}, фильтр дня "
+        f"{'вкл' if a.require_day else 'выкл'} (лонг ≥{DAY_LONG_MIN:g}%, шорт ≤{DAY_SHORT_MAX:g}%), "
+        f"мин. диапазон 24ч {a.min_range:g}%, макс. {a.max_bars} свечей в сделке"
     )
 
 
@@ -689,6 +806,7 @@ OPT_LIMITS = {
     "rr": ("rr", 0.5, 6.0),
     "minstop": ("min_stop_pct", 0.0, 5.0),
     "maxbars": ("max_bars", 8, 400),
+    "range": ("min_range", 0.0, 15.0),  # мин. диапазон 24ч, % («монета в игре»)
     "fee": ("fee", 0.0, 0.2),  # вводится в процентах за сторону, например fee=0.02
     "slip": ("slip", 0.0, 0.2),
 }
@@ -710,6 +828,8 @@ def parse_cmd_args(args):
                 opts[name] = int(val) if name == "max_bars" else val
             elif k == "trend":
                 opts["require_trend"] = v.lower() not in off
+            elif k == "day":
+                opts["require_day"] = v.lower() not in off
             elif k == "excl":
                 opts["exclude_on"] = v.lower() not in off
             else:
@@ -1022,6 +1142,8 @@ def format_position(pos, ev, alert=False):
 
 def handle_alert(pos, ev):
     """Шлёт сообщение при смене статуса, а при статусах «закрывать» повторяет раз в 2 часа до /close."""
+    if time.time() < pos.get("snooze_until", 0):
+        return False  # пользователь попросил тишину: статус не меняем, чтобы сообщить после окончания паузы
     prev, now = pos.get("status", "hold"), ev["status"]
     send = False
     if now != prev:
@@ -1032,7 +1154,7 @@ def handle_alert(pos, ev):
         text = format_position(pos, ev, alert=True)
         if now == "hold" and prev != "hold":
             text = f"✅ Ситуация по {pos['symbol'].split('/')[0]} нормализовалась.\n" + text
-        send_telegram(text)
+        send_telegram(text, buttons=position_buttons(pos))
         pos["alert_ts"] = time.time()
     pos["status"] = now
     return send
@@ -1071,24 +1193,23 @@ def send_positions_report(title="📋 Позиции"):
     with POS_LOCK:
         items = list(POSITIONS.values())
     if not items:
-        send_telegram("Нет позиций под наблюдением. Добавить: /open ETH long 3200 3050")
+        send_telegram("Нет позиций под наблюдением. Они появляются по кнопке «Открыл» под сигналом или командой /open.")
         return
-    blocks = [f"{title}: {len(items)}"]
+    send_telegram(f"{title}: {len(items)}")
     restore = []
     for pos in items:
         try:
             with MON_LOCK:
                 ev = evaluate_position(get_mon_ex(), pos)
-            blocks.append(format_position(pos, ev))
+            send_telegram(format_position(pos, ev), buttons=position_buttons(pos))
         except Exception as e:
-            blocks.append(f"{pos['symbol']}: не удалось оценить ({str(e)[:80]})")
+            send_telegram(f"{pos['symbol']}: не удалось оценить ({str(e)[:80]})")
         base = pos["symbol"].split("/")[0]
         restore.append(f"/open {base} {'long' if pos['side'] == 1 else 'short'} {pos['entry']:g} {pos['stop']:g}"
                        + (f" tp={pos['tp']:g}" if pos.get("tp") else "") + (f" qty={pos['qty']:g}" if pos.get("qty") else "")
                        + f" risk={pos['risk_dist']:g}")
-    blocks.append("Если сервис перезапустится и список обнулится (на Render файлы не сохраняются между деплоями), "
+    send_telegram("Если сервис перезапустится и список обнулится (на Render файлы не сохраняются между деплоями), "
                   "повторите команды:\n" + "\n".join(restore))
-    _send_blocks(blocks)
 
 
 def _parse_side(x):
@@ -1198,12 +1319,65 @@ def cmd_close(args):
             pos_save()
         send_telegram(f"Все позиции ({n}) убраны из наблюдения.")
         return
-    sym = norm_symbol(args[0])
+    send_telegram(close_position(norm_symbol(args[0])))
+
+
+# ----------------------------- кнопки в уведомлениях -----------------------------
+def tg_api(method, payload):
+    if not TG_TOKEN:
+        return
+    try:
+        requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=payload, timeout=15)
+    except Exception as e:
+        log(f"Telegram {method}:", str(e)[:100])
+
+
+def position_buttons(pos):
+    base = pos["symbol"].split("/")[0]
+    return [[("🔒 Закрыл позицию", f"c|{base}"), ("🔕 Тишина 4ч", f"h|{base}")]]
+
+
+def open_from_signal(sig):
+    """Кнопка «Открыл»: берём вход, стоп и цель из сигнала. Если вы вошли по другой цене, пересоздайте через /open."""
+    sym, side = sig["symbol"], sig["dir"]
+    try:
+        with MON_LOCK:
+            trend_open = daily_trend(get_mon_ex(), sym)
+    except Exception:
+        trend_open = None
+    with POS_LOCK:
+        if len(POSITIONS) >= 20 and sym not in POSITIONS:
+            send_telegram("❌ Не больше 20 позиций под наблюдением.")
+            return
+        POSITIONS[sym] = {
+            "symbol": sym, "side": side, "entry": sig["entry"], "stop": sig["stop"],
+            "risk_dist": abs(sig["entry"] - sig["stop"]), "tp": sig["tp1"], "qty": sig["qty"],
+            "opened_ts": time.time(), "trend_open": trend_open, "status": "hold", "alert_ts": 0, "snooze_until": 0,
+        }
+        pos = POSITIONS[sym]
+        pos_save()
+    send_telegram(
+        f"📌 Слежу за {sym.split('/')[0]} {'LONG' if side == 1 else 'SHORT'}: вход {sig['entry']:.6g}, стоп {sig['stop']:.6g}, "
+        f"цель {sig['tp1']:.6g}. Присылаю сообщение только при смене статуса. Если вы вошли по другой цене, "
+        f"пересоздайте через /open. Стоп-ордер на бирже обязателен."
+    )
+    try:
+        with MON_LOCK:
+            ev = evaluate_position(get_mon_ex(), pos)
+        with POS_LOCK:
+            pos["status"] = ev["status"]
+            pos_save()
+        send_telegram(format_position(pos, ev), buttons=position_buttons(pos))
+    except Exception as e:
+        log("оценка после кнопки Открыл:", e)
+
+
+def close_position(sym):
     with POS_LOCK:
         pos = POSITIONS.get(sym)
+    base = sym.split("/")[0]
     if not pos:
-        send_telegram(f"Позиции {sym.split('/')[0]} нет под наблюдением.")
-        return
+        return f"Позиции {base} нет под наблюдением."
     tail = ""
     try:
         with MON_LOCK:
@@ -1214,7 +1388,41 @@ def cmd_close(args):
     with POS_LOCK:
         POSITIONS.pop(sym, None)
         pos_save()
-    send_telegram(f"Позиция {sym.split('/')[0]} убрана из наблюдения.{tail}")
+    return f"Позиция {base} убрана из наблюдения.{tail}"
+
+
+def snooze_position(sym, hours=4):
+    with POS_LOCK:
+        pos = POSITIONS.get(sym)
+        if not pos:
+            return f"Позиции {sym.split('/')[0]} нет под наблюдением."
+        pos["snooze_until"] = time.time() + hours * 3600
+        pos_save()
+    return f"Не беспокою по {sym.split('/')[0]} {hours} ч. Стоп-ордер на бирже должен стоять."
+
+
+def handle_callback(cb):
+    msg = cb.get("message") or {}
+    if str((msg.get("chat") or {}).get("id")) != TG_CHAT:
+        return  # кнопки принимаем только от владельца
+    kind, _, arg = (cb.get("data") or "").partition("|")
+    toast = "Принято"
+    if kind == "x":
+        toast = "Пропущено"
+    elif kind == "h":
+        toast = snooze_position(norm_symbol(arg))
+    tg_api("answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": toast[:190]})
+    if msg.get("message_id"):  # убираем кнопки, чтобы не нажать дважды
+        tg_api("editMessageReplyMarkup", {"chat_id": TG_CHAT, "message_id": msg["message_id"],
+                                          "reply_markup": {"inline_keyboard": []}})
+    if kind == "o":
+        sig = SIGNALS.get(arg)
+        if sig:
+            threading.Thread(target=open_from_signal, args=(sig,), daemon=True).start()
+        else:
+            send_telegram("Сигнал устарел (после перезапуска бот его не помнит). Добавьте позицию командой /open.")
+    elif kind == "c":
+        threading.Thread(target=lambda: send_telegram(close_position(norm_symbol(arg))), daemon=True).start()
 
 
 def handle_command(text):
@@ -1232,6 +1440,8 @@ def handle_command(text):
             f"пар: {STATE['pairs']}. Последний скан: {STATE['last_scan']}. Мин. балл: {MIN_SCORE}. "
             f"Фильтры: режим {'ВКЛ' if USE_REGIME else 'выкл'}, фандинг {'ВКЛ' if USE_FUNDING else 'выкл'}, "
             f"OI {'ВКЛ' if USE_OI else 'выкл'}. Мин. стоп {MIN_STOP_PCT:g}%. "
+            f"Монет в игре: {STATE.get('universe', {}).get('in_play', '?')} из {STATE.get('universe', {}).get('all', '?')}, "
+            f"проверено в последнем скане: {STATE.get('scanned', '?')}. Фильтр дня: {'ВКЛ' if DAY_FILTER else 'выкл'}. "
             f"Не-крипто исключены: {'да' if EXCLUDE_ON else 'нет'}. Шторм BTC: {'ДА' if STATE.get('storm') else 'нет'} "
             f"(x{STATE.get('btc_ratio', '?')})."
         )
@@ -1299,7 +1509,7 @@ def telegram_commands_loop():
         log("getUpdates init:", e)
     while True:
         try:
-            params = {"timeout": 30}
+            params = {"timeout": 30, "allowed_updates": json.dumps(["message", "callback_query"])}
             if offset is not None:
                 params["offset"] = offset
             resp = requests.get(f"{base}/getUpdates", params=params, timeout=45)
@@ -1309,6 +1519,9 @@ def telegram_commands_loop():
                 continue
             for upd in resp.json().get("result", []):
                 offset = upd["update_id"] + 1
+                if upd.get("callback_query"):
+                    handle_callback(upd["callback_query"])
+                    continue
                 msg = upd.get("message") or {}
                 if str(msg.get("chat", {}).get("id")) != TG_CHAT:
                     continue  # команды принимаем только от владельца

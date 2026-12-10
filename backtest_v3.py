@@ -186,7 +186,8 @@ def attach(df15, avail_ts, values):
 
 
 # ----------------------------- сигналы и сделки -----------------------------
-def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_score, require_trend=True):
+def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_score, require_trend=True,
+                    require_day=None, min_range=None):
     """Список (i, side, strategy, score, regime, funding, oi_chg). Предфильтр использует только
     необходимые условия сетапов, поэтому результат равен полному перебору, но быстрее."""
     c, lo, hi = df15["close"].values, df15["low"].values, df15["high"].values
@@ -205,7 +206,7 @@ def collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_sco
         bt = 0 if np.isnan(btc[i]) else int(btc[i])
         rg = 0 if np.isnan(regime[i]) else int(regime[i])
         for side in (1, -1):
-            for name, score, _ in check_signals(w, t1h, bt, side, require_trend):
+            for name, score, _ in check_signals(w, t1h, bt, side, require_trend, require_day, min_range):
                 if score >= min_score:
                     out.append((i, side, name, score, rg, nz(funding[i]), nz(oi_chg[i])))
     return out
@@ -312,7 +313,8 @@ def prepare_all(data, btc1h_raw, a, min_score):
         else:
             oi_chg = np.full(len(df15), np.nan)
         sigs = collect_signals(df15, trend, regime, btc, funding, oi_chg, start_ts, min_score,
-                               getattr(a, "require_trend", True))
+                               getattr(a, "require_trend", True), getattr(a, "require_day", None),
+                               getattr(a, "min_range", None))
         for s in sigs:
             cov["funding"][0] += s[5] is not None
             cov["oi"][0] += s[6] is not None
