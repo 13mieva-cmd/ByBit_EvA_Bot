@@ -37,6 +37,15 @@ inflow_scanner_v3_render.py
   DAY_LONG_MIN / DAY_SHORT_MAX  пороги этого фильтра, %                (по умолчанию 0 и 0)
   MAX_PER_SCAN / MAX_SAME_DIR   не больше сигналов за скан / в одну сторону (по умолчанию 5 и 3)
   SCAN_TIME_BUDGET лимит времени одного скана, секунд                  (по умолчанию 780)
+  SWEEP            1 = входы по снятию ликвидности (прокол уровня стопов и возврат)  (по умолчанию 1)
+  SWEEP_MIN_DEPTH / SWEEP_MAX_DEPTH  глубина прокола в ATR(15м)  (по умолчанию 0.1 и 2.0)
+  SWEEP_VOL        объём сигнальной свечи не меньше N x среднего (по умолчанию 1.3)
+  SWEEP_MIN_STOP_PCT  не брать узкие стопы, % цены                (по умолчанию 0.6)
+  SWEEP_DAY_FILTER 1 = лонг только если монета не в минусе сегодня (по умолчанию 1)
+  RADAR            1 = радар уровней; RADAR_ATR (0.8), RADAR_MAX_PER_SCAN (3), RADAR_COOLDOWN_H (6)
+  MICRO            1 = снимок стакана (OBI) и потока сделок в карточках, журнал в MICRO_LOG
+  USE_OBI          1 = отклонять сигналы, против которых стакан (не проверено; по умолчанию 0)
+  CHARTS           1 = карточки с графиком (нужен matplotlib)      (по умолчанию 1)
   PORT             Render задаёт сам
 
 Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
@@ -50,6 +59,7 @@ import secrets
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -100,6 +110,32 @@ MAX_PER_SCAN = int(os.getenv("MAX_PER_SCAN", "5"))             # не больш
 MAX_SAME_DIR = int(os.getenv("MAX_SAME_DIR", "3"))             # не больше сигналов в одну сторону за скан
 SCAN_TIME_BUDGET = int(os.getenv("SCAN_TIME_BUDGET", "780"))   # лимит времени одного скана, секунд
 DF_CACHE = {}  # часовые свечи на текущий час, чтобы не перезапрашивать каждые 15 минут
+# Радар уровней (скопления стопов и стены в стакане)
+RADAR_ON = os.getenv("RADAR", "1").strip() == "1"
+RADAR_ATR = float(os.getenv("RADAR_ATR", "0.8"))               # «подходит»: до уровня не дальше N ATR(1ч)
+RADAR_MAX_PER_SCAN = int(os.getenv("RADAR_MAX_PER_SCAN", "3"))
+RADAR_COOLDOWN_H = float(os.getenv("RADAR_COOLDOWN_H", "6"))    # не повторять монету N часов
+WALL_MULT = float(os.getenv("WALL_MULT", "6"))                 # «стена»: корзина заявок в N раз больше медианной
+WALL_MIN_USDT = float(os.getenv("WALL_MIN_USDT", "100000"))    # и не меньше этой суммы
+BOOK_RANGE_PCT = float(os.getenv("BOOK_RANGE_PCT", "1.0"))     # смотреть стакан в пределах ±N% от цены
+RADAR_CANDS = []   # кандидаты текущего скана
+RADAR_SENT = {}    # symbol -> время последней отправки
+MUTED = {}         # монета -> до какого времени не показывать
+# Вход по снятию ликвидности, микроструктура, графики
+SWEEP_ON = os.getenv("SWEEP", "1").strip() == "1"
+SWEEP_MIN_DEPTH = float(os.getenv("SWEEP_MIN_DEPTH", "0.1"))   # прокол уровня не меньше N ATR(15м)
+SWEEP_MAX_DEPTH = float(os.getenv("SWEEP_MAX_DEPTH", "2.0"))   # глубже это уже пробой, а не снятие
+SWEEP_VOL = float(os.getenv("SWEEP_VOL", "1.3"))               # объём свечи не меньше N x среднего
+SWEEP_STOP_BUF = float(os.getenv("SWEEP_STOP_BUF", "0.15"))    # запас стопа за хвостом, ATR(15м)
+SWEEP_MAX_DIST = float(os.getenv("SWEEP_MAX_DIST", "2.5"))     # уровень не дальше N ATR(1ч) от цены
+SWEEP_MIN_STOP_PCT = float(os.getenv("SWEEP_MIN_STOP_PCT", "0.6"))  # узкие стопы съедают комиссии
+SWEEP_DAY_FILTER = os.getenv("SWEEP_DAY_FILTER", "1").strip() == "1"  # лонг только у не падающих сегодня монет
+SWEEP_MIN_SCORE = int(os.getenv("SWEEP_MIN_SCORE", "2"))
+MICRO_ON = os.getenv("MICRO", "1").strip() == "1"              # снимок стакана и потока сделок для карточек
+MICRO_LOG = os.getenv("MICRO_LOG", "micro_log.jsonl")
+USE_OBI = os.getenv("USE_OBI", "0").strip() == "1"             # отсеивать сигналы, против которых стакан (не проверено)
+OBI_MIN = float(os.getenv("OBI_MIN", "0"))
+CHARTS = os.getenv("CHARTS", "1").strip() == "1"
 
 STATE = {
     "started": time.time(),
@@ -432,6 +468,710 @@ def fmt(sig):
 
 
 # ----------------------------- сканирование -----------------------------
+# ----------------------------- радар уровней: скопления стопов и стены в стакане -----------------------------
+def swing_flags(high, low, w=3):
+    """Локальные максимумы/минимумы: бар выше (ниже) w баров слева и не ниже (не выше) w баров справа.
+    Подтверждаются только через w баров после формирования (без заглядывания вперёд)."""
+    n = len(high)
+    sh, sl = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    for k in range(w, n - w):
+        if high[k] > high[k - w:k].max() and high[k] >= high[k + 1:k + w + 1].max():
+            sh[k] = True
+        if low[k] < low[k - w:k].min() and low[k] <= low[k + 1:k + w + 1].min():
+            sl[k] = True
+    return sh, sl
+
+
+def _merge_levels(levels, tol, side):
+    lv = sorted([x for x in levels if x["side"] == side], key=lambda x: x["price"], reverse=(side == "down"))
+    out = []
+    for L in lv:
+        if out and abs(L["price"] - out[-1]["price"]) <= tol:
+            m = out[-1]
+            m["kinds"] = m["kinds"] | L["kinds"]
+            m["touches"] = max(m["touches"], L["touches"])
+            m["price"] = max(m["price"], L["price"]) if side == "up" else min(m["price"], L["price"])
+        else:
+            out.append(dict(L))
+    return out
+
+
+def find_levels(high, low, ts, i, atr_i, price, flags=None, w=3, lookback=168, tol_atr=0.3):
+    """Где вероятно скопились стопы (по ЗАКРЫТЫМ часовым свечам до индекса i включительно):
+    равные максимумы/минимумы (>= 2 касаний), максимум/минимум прошлых суток UTC, 7-дневный максимум/минимум.
+    Возвращает только «живые» уровни: цена после их формирования их ещё не пробивала."""
+    lo = max(0, i - lookback + 1)
+    tol = max(tol_atr * atr_i, price * 0.001)
+    sh, sl = flags if flags is not None else swing_flags(high, low, w)
+    levels = []
+    for side, arr, flag in (("up", high, sh), ("down", low, sl)):
+        idx = np.nonzero(flag[lo + w:max(i - w + 1, lo + w)])[0] + lo + w
+        pts = sorted(((arr[k], k) for k in idx), key=lambda x: x[0])
+        groups, cur = [], []
+        for p, k in pts:
+            if cur and abs(p - cur[0][0]) <= tol:
+                cur.append((p, k))
+            else:
+                if cur:
+                    groups.append(cur)
+                cur = [(p, k)]
+        if cur:
+            groups.append(cur)
+        for g in groups:
+            if len(g) < 2:
+                continue
+            lvl = max(p for p, _ in g) if side == "up" else min(p for p, _ in g)
+            levels.append({"side": side, "price": float(lvl), "kinds": {"eq"}, "touches": len(g),
+                           "last_k": max(k for _, k in g)})
+    # прошлые сутки UTC и неделя
+    day = int(ts[i] // 86_400_000)
+    dts = ts[lo:i + 1] // 86_400_000
+    hh, ll = high[lo:i + 1], low[lo:i + 1]
+    prev, today = dts == day - 1, dts == day
+    if prev.any():
+        pdh, pdl = float(hh[prev].max()), float(ll[prev].min())
+        levels.append({"side": "up", "price": pdh, "kinds": {"pd"}, "touches": 1, "last_k": lo})
+        levels.append({"side": "down", "price": pdl, "kinds": {"pd"}, "touches": 1, "last_k": lo})
+    if i - lo >= 24:
+        levels.append({"side": "up", "price": float(high[lo:i].max()), "kinds": {"w7"}, "touches": 1, "last_k": lo})
+        levels.append({"side": "down", "price": float(low[lo:i].min()), "kinds": {"w7"}, "touches": 1, "last_k": lo})
+    live = []
+    for L in levels:  # уровень жив, только если цена его не пробивала с момента формирования
+        seg_h, seg_l = high[L["last_k"] + 1:i + 1], low[L["last_k"] + 1:i + 1]
+        if L["kinds"] == {"pd"}:
+            seg_h, seg_l = hh[today], ll[today]
+        if L["side"] == "up":
+            if price >= L["price"] or (len(seg_h) and seg_h.max() >= L["price"]):
+                continue
+        else:
+            if price <= L["price"] or (len(seg_l) and seg_l.min() <= L["price"]):
+                continue
+        live.append(L)
+    return _merge_levels(live, tol, "up") + _merge_levels(live, tol, "down")
+
+
+def level_label(L):
+    up = L["side"] == "up"
+    parts = []
+    if "eq" in L["kinds"]:
+        parts.append(f"равные {'максимумы' if up else 'минимумы'} ×{L['touches']}")
+    if "pd" in L["kinds"]:
+        parts.append("максимум прошлых суток" if up else "минимум прошлых суток")
+    if "w7" in L["kinds"]:
+        parts.append("недельный максимум" if up else "недельный минимум")
+    return " + ".join(parts)
+
+
+def level_bucket(L):
+    """Группа уровня для статистики."""
+    if "eq" in L["kinds"] and L["touches"] >= 3:
+        return "равные ×3+"
+    if "eq" in L["kinds"]:
+        return "равные ×2"
+    return "суточный" if "pd" in L["kinds"] else "недельный"
+
+
+def nearest_levels(levels, price, atr_i):
+    """Ближайший живой уровень сверху и снизу с расстоянием."""
+    out = {}
+    for side in ("up", "down"):
+        cand = [x for x in levels if x["side"] == side]
+        if not cand:
+            out[side] = None
+            continue
+        L = min(cand, key=lambda x: abs(x["price"] - price))
+        out[side] = dict(L, dist=abs(L["price"] - price), dist_pct=abs(L["price"] / price - 1) * 100,
+                         dist_atr=abs(L["price"] - price) / atr_i if atr_i > 0 else 9e9)
+    return out
+
+
+def radar_candidate(sym, df1h, df15):
+    """Монета, цена которой приближается к живому уровню (двигаясь в его сторону)."""
+    if len(df1h) < 60:
+        return None
+    i = len(df1h) - 1
+    h, l, ts = df1h["high"].values, df1h["low"].values, df1h["ts"].values
+    a1 = float(df1h["atr"].iloc[-1])
+    price = float(df15["close"].iloc[-1])
+    if a1 <= 0 or len(df15) < 6:
+        return None
+    near = nearest_levels(find_levels(h, l, ts, i, a1, price), price, a1)
+    mom = price - float(df15["close"].iloc[-5])  # движение за последний час
+    out = []
+    if near["up"] and near["up"]["dist_atr"] <= RADAR_ATR and mom > 0:
+        out.append(near["up"])
+    if near["down"] and near["down"]["dist_atr"] <= RADAR_ATR and mom < 0:
+        out.append(near["down"])
+    if not out:
+        return None
+    r = df15.iloc[-1]
+    strength = max(L["touches"] + 2 * (len(L["kinds"]) - 1) for L in out)
+    return {"symbol": sym, "price": price, "levels": out, "strength": strength,
+            "dist_atr": min(L["dist_atr"] for L in out), "day_ref": float(r["day_ref"]), "range24": float(r["range24"]),
+            "atr1h_pct": a1 / price * 100, "_ctx": {"df15": df15.tail(110).copy(), "df1h": df1h}}
+
+
+def analyze_book(book, mid, range_pct=None):
+    """Стены в стакане в пределах range_pct от цены: самая крупная «корзина» заявок и во сколько раз она
+    больше обычной. API отдаёт ограниченную глубину (у BTC/ETH это доли процента), поэтому диапазон
+    сужается до реально покрытого."""
+    range_pct = range_pct or BOOK_RANGE_PCT
+    bids, asks = book.get("bids") or [], book.get("asks") or []
+    if not bids or not asks or mid <= 0:
+        return None
+    cov = min((mid - min(b[0] for b in bids)) / mid * 100, (max(a[0] for a in asks) - mid) / mid * 100)
+    rng = min(range_pct, cov)
+    out = {"covered_pct": cov, "range_pct": rng, "walls": {}}
+    if rng < 0.1:
+        return out  # глубины стакана недостаточно
+    width = mid * rng / 100 / 20  # 20 корзин
+    for side, rows, sgn in (("bid", bids, -1), ("ask", asks, 1)):
+        edge = mid * (1 + sgn * rng / 100)
+        near_edge = min(mid, edge) if sgn == 1 else edge
+        buckets, total = {}, 0.0
+        for row in rows:
+            p, a = row[0], row[1]
+            if (sgn == 1 and not mid <= p <= edge) or (sgn == -1 and not edge <= p <= mid):
+                continue
+            k = int(abs(p - mid) / width)
+            buckets[k] = buckets.get(k, 0.0) + p * a
+            total += p * a
+        out[side + "_total"] = total
+        if len(buckets) < 5:
+            continue
+        vals = sorted(buckets.values())
+        med = vals[len(vals) // 2]
+        kmax = max(buckets, key=buckets.get)
+        price = mid + sgn * (kmax + 0.5) * width
+        out["walls"][side] = {"price": price, "notional": buckets[kmax], "mult": buckets[kmax] / med if med > 0 else 0.0,
+                              "dist_pct": abs(price / mid - 1) * 100}
+    return out
+
+
+def _fmt_usd(x):
+    return f"{x / 1e6:.1f} млн" if x >= 1e6 else f"{x / 1e3:.0f} тыс"
+
+
+# ----------------------------- график в карточке -----------------------------
+def depth_profile(book, mid, rng_pct, buckets=20):
+    """Заявки стакана по ценовым корзинам для боковой панели графика."""
+    if not book or rng_pct <= 0 or mid <= 0:
+        return []
+    width = mid * rng_pct / 100 / buckets
+    out = []
+    for side, rows, sgn in (("bid", book.get("bids") or [], -1), ("ask", book.get("asks") or [], 1)):
+        acc = {}
+        for row in rows:
+            p, a = row[0], row[1]
+            d = (p - mid) * sgn
+            if d < 0 or d > mid * rng_pct / 100:
+                continue
+            k = int(d / width)
+            acc[k] = acc.get(k, 0.0) + p * a
+        for k, v in acc.items():
+            out.append((mid + sgn * (k + 0.5) * width, v, side))
+    return out
+
+
+def make_chart(sym, df, levels=(), entry=None, stop=None, tps=(), sweep=None, profile=None, walls=None, title=""):
+    """PNG с 15м свечами за сутки, уровнями ликвидности, входом/стопом/целями, меткой снятия и профилем стакана.
+    Возвращает bytes или None (если matplotlib недоступен или произошла ошибка)."""
+    try:
+        import io
+
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Rectangle
+    except Exception as e:
+        log("график недоступен (нет matplotlib):", str(e)[:80])
+        return None
+    fig = None
+    try:
+        d = df.tail(96).reset_index(drop=True)
+        n = len(d)
+        bg, fg, upc, dnc = "#0f1419", "#d7dde4", "#26a69a", "#ef5350"
+        fig = plt.figure(figsize=(9.6, 6.0), dpi=100, facecolor=bg)
+        has_prof = bool(profile)
+        gs = fig.add_gridspec(1, 2 if has_prof else 1, width_ratios=[5, 1] if has_prof else [1], wspace=0.02)
+        ax = fig.add_subplot(gs[0])
+        ax2 = fig.add_subplot(gs[1], sharey=ax) if has_prof else None
+        for a_ in (ax, ax2):
+            if a_ is not None:
+                a_.set_facecolor(bg)
+                for sp in a_.spines.values():
+                    sp.set_color("#2a323c")
+                a_.tick_params(colors=fg, labelsize=8)
+        for x in range(n):
+            o, h, l, c = (float(d[k].iloc[x]) for k in ("open", "high", "low", "close"))
+            col = upc if c >= o else dnc
+            ax.vlines(x, l, h, color=col, linewidth=1)
+            ax.add_patch(Rectangle((x - 0.32, min(o, c)), 0.64, max(abs(c - o), (h - l) * 0.02, 1e-12), color=col))
+        ys = [float(d["low"].min()), float(d["high"].max())]
+        for L in levels:
+            up = L["side"] == "up"
+            col = "#ff8a80" if up else "#69f0ae"
+            ax.axhline(L["price"], color=col, linestyle="--", linewidth=1.1, alpha=0.9)
+            ax.text(n - 0.5, L["price"], f" {level_label(L)}  {L['price']:.6g}", color=col, fontsize=8,
+                    ha="right", va="bottom", bbox=dict(facecolor=bg, edgecolor="none", alpha=0.7, pad=1))
+            ys.append(L["price"])
+        if entry is not None:
+            ax.axhline(entry, color="#ffffff", linewidth=1.2)
+            ax.text(0.2, entry, f" вход {entry:.6g}", color="#ffffff", fontsize=8, va="bottom")
+            ys.append(entry)
+        if stop is not None:
+            ax.axhline(stop, color="#ff5252", linewidth=1.2)
+            ax.text(0.2, stop, f" стоп {stop:.6g}", color="#ff5252", fontsize=8, va="top")
+            ys.append(stop)
+            if entry is not None:
+                ax.axhspan(min(entry, stop), max(entry, stop), color="#ff5252", alpha=0.10)
+        for k, tp in enumerate(tps, 1):
+            ax.axhline(tp, color="#00e676", linewidth=1.0, linestyle=":")
+            ax.text(0.2, tp, f" цель {k}: {tp:.6g}", color="#00e676", fontsize=8, va="bottom")
+            ys.append(tp)
+        if sweep:
+            xs, ex_ = n - 1, sweep["extreme"]
+            off = (max(ys) - min(ys)) * 0.08 * (1 if sweep["dir"] == -1 else -1)
+            ax.annotate("снятие ликвидности", xy=(xs, ex_), xytext=(max(xs - 20, 1), ex_ + off), color="#ffd740", fontsize=9,
+                        arrowprops=dict(arrowstyle="->", color="#ffd740"), ha="center")
+            ys.append(ex_ + off)
+        pad = (max(ys) - min(ys)) * 0.06
+        ax.set_ylim(min(ys) - pad, max(ys) + pad)
+        ax.set_xlim(-1, n + 1)
+        step = 12
+        ticks = list(range(0, n, step))
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([time.strftime("%H:%M", time.gmtime(int(d["ts"].iloc[t]) / 1000)) for t in ticks])
+        ax.grid(color="#1d252e", linewidth=0.6)
+        ax.set_title(title or f"{sym.split('/')[0]}/USDT, 15м (UTC)", color=fg, fontsize=11, loc="left")
+        if has_prof:
+            mx = max(v for _, v, _ in profile) or 1.0
+            wid = abs(profile[0][0] - profile[1][0]) if len(profile) > 1 else 1.0
+            for p, v, side in profile:
+                ax2.barh(p, v, height=min(abs(p - q) for q, _, _ in profile if q != p) * 0.9 if len(profile) > 1 else wid,
+                         color=upc if side == "bid" else dnc, alpha=0.75)
+            for side, w in (walls or {}).items():
+                ax2.text(mx * 0.98, w["price"], f"{_fmt_usd(w['notional'])}", color="#ffd740", fontsize=7, ha="right", va="center")
+            ax2.set_xlim(0, mx * 1.05)
+            ax2.set_xticks([])
+            ax2.tick_params(labelleft=False)
+            ax2.set_title("стакан", color=fg, fontsize=9)
+        buf = io.BytesIO()
+        fig.savefig(buf, format="png", facecolor=bg, bbox_inches="tight")
+        return buf.getvalue()
+    except Exception as e:
+        log("график не построен:", str(e)[:120])
+        return None
+    finally:
+        if fig is not None:
+            plt.close(fig)
+
+
+def send_photo(png, caption, buttons=None):
+    if not TG_TOKEN or not TG_CHAT or not png:
+        return False
+    data = {"chat_id": TG_CHAT, "caption": caption[:1024]}
+    if buttons:
+        data["reply_markup"] = json.dumps(
+            {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+        )
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto", data=data,
+                          files={"photo": ("chart.png", png, "image/png")}, timeout=40)
+        if r.status_code == 200:
+            return True
+        log("Telegram sendPhoto:", r.status_code, r.text[:150])
+    except Exception as e:
+        log("Telegram sendPhoto ошибка:", str(e)[:100])
+    return False
+
+
+def send_card(text, png=None, buttons=None):
+    """Карточка: график с подписью (до 1024 символов), а если не вышло, то обычный текст."""
+    if png and CHARTS and len(text) <= 1024 and send_photo(png, text, buttons):
+        return True
+    return send_telegram(text, buttons=buttons)
+
+
+# ----------------------------- снятие ликвидности (вход по снятию стопов) -----------------------------
+SWEEP_P = SimpleNamespace(min_depth=SWEEP_MIN_DEPTH, max_depth=SWEEP_MAX_DEPTH, vol_min=SWEEP_VOL)
+
+
+def sweep_on_bar(h, l, c, v, vol_ma, atr15, prev_close, levels, fresh_hi, fresh_lo, p):
+    """Проверка одной ЗАКРЫТОЙ 15м свечи на снятие ликвидности: свеча проколола живой уровень, но закрылась
+    обратно по свою сторону уровня, с отвергающим хвостом и повышенным объёмом.
+    fresh_hi/fresh_lo: максимум/минимум 15м свечей после закрытия последней часовой и до этой (уровень не должен
+    быть снят раньше). Возвращает лучшего кандидата или None."""
+    if atr15 <= 0 or h <= l:
+        return None
+    rng = h - l
+    vr = v / vol_ma if vol_ma else 0.0
+    if vr < p.vol_min:
+        return None
+    best = None
+    for L in levels:
+        P = L["price"]
+        if L["side"] == "up":  # сняли стопы над уровнем: цена вернулась под него -> шорт
+            depth = (h - P) / atr15
+            ok = c < P and prev_close < P and fresh_hi < P and (h - c) / rng >= 0.5
+            d, extreme = -1, h
+        else:                  # сняли стопы под уровнем: цена вернулась над него -> лонг
+            depth = (P - l) / atr15
+            ok = c > P and prev_close > P and fresh_lo > P and (c - l) / rng >= 0.5
+            d, extreme = 1, l
+        if not ok or not (p.min_depth <= depth <= p.max_depth):
+            continue
+        strength = L["touches"] + 2 * (len(L["kinds"]) - 1)
+        cand = {"dir": d, "level": L, "depth_atr": float(depth), "extreme": float(extreme), "rvol": float(vr),
+                "strength": strength}
+        if best is None or (strength, -depth) > (best["strength"], -best["depth_atr"]):
+            best = cand
+    return best
+
+
+def sweep_signal(sym, df1h, df15, t1h, reg=0):
+    """Живой сигнал: последняя закрытая 15м свеча сняла ликвидность на уровне, найденном по часовым свечам."""
+    if len(df1h) < 60 or len(df15) < 12:
+        return None
+    i1 = len(df1h) - 1
+    h1, l1, ts1 = df1h["high"].values, df1h["low"].values, df1h["ts"].values
+    a1 = float(df1h["atr"].iloc[-1])
+    r, prev = df15.iloc[-1], df15.iloc[-2]
+    atr15, prev_close = float(r["atr"]), float(prev["close"])
+    if a1 <= 0 or atr15 <= 0:
+        return None
+    levels = [L for L in find_levels(h1, l1, ts1, i1, a1, prev_close) if abs(L["price"] - prev_close) / a1 <= SWEEP_MAX_DIST]
+    if not levels:
+        return None
+    since = ts1[i1] + 3_600_000
+    mid = df15[(df15["ts"] >= since) & (df15["ts"] < r["ts"])]
+    fresh_hi = float(mid["high"].max()) if len(mid) else -1e18
+    fresh_lo = float(mid["low"].min()) if len(mid) else 1e18
+    cand = sweep_on_bar(float(r["high"]), float(r["low"]), float(r["close"]), float(r["volume"]), float(r["vol_ma"]),
+                        atr15, prev_close, levels, fresh_hi, fresh_lo, SWEEP_P)
+    if not cand:
+        return None
+    d = cand["dir"]
+    if SWEEP_DAY_FILTER and ((d == 1 and r["day_ref"] < DAY_LONG_MIN) or (d == -1 and r["day_ref"] > DAY_SHORT_MAX)):
+        return None
+    if MIN_DAY_RANGE > 0 and r["range24"] < MIN_DAY_RANGE:
+        return None
+    entry = float(r["close"])
+    stop = cand["extreme"] - d * SWEEP_STOP_BUF * atr15
+    dist = abs(entry - stop)
+    if dist <= 0 or (d == 1 and stop >= entry) or (d == -1 and stop <= entry):
+        return None
+    stop_pct = 100 * dist / entry
+    if SWEEP_MIN_STOP_PCT > 0 and stop_pct < SWEEP_MIN_STOP_PCT:
+        return None
+    L = cand["level"]
+    score, why = 1, [f"снят уровень {L['price']:.6g} ({level_label(L)}): прокол {cand['depth_atr']:.1f} ATR, "
+                     f"свеча закрылась обратно {'под' if d == -1 else 'над'} уровнем"]
+    if t1h == d:
+        score += 1
+        why.append("по тренду 1ч")
+    if cand["rvol"] >= 2.0:
+        score += 1
+        why.append(f"объём x{cand['rvol']:.1f}")
+    if cand["strength"] >= 3:
+        score += 1
+        why.append("сильный уровень")
+    if score < SWEEP_MIN_SCORE:
+        return None
+    return {
+        "symbol": sym, "dir": d, "regime": reg, "funding": None, "oi_chg": None,
+        "side": "LONG" if d == 1 else "SHORT", "strategy": "Снятие ликвидности", "kind": "sweep",
+        "score": score, "why": "; ".join(why), "entry": entry, "stop": stop,
+        "tp1": entry + d * 2 * dist, "tp2": entry + d * 3 * dist, "qty": (BALANCE * RISK_PCT / 100) / dist,
+        "ts": int(r["ts"]), "rvol": cand["rvol"], "day_ref": float(r["day_ref"]), "range24": float(r["range24"]),
+        "stop_pct": stop_pct, "extreme": cand["extreme"], "level": L, "depth_atr": cand["depth_atr"],
+    }
+
+
+# ----------------------------- микроструктура: стакан и поток сделок -----------------------------
+def book_features(book, mid):
+    """OBI (перекос заявок), спред и «микроцена» по снимку стакана. Это снимок, а не история: на нём нельзя
+    сделать бэктест, поэтому пока он только показывается и пишется в журнал для проверки."""
+    bids, asks = book.get("bids") or [], book.get("asks") or []
+    if not bids or not asks or mid <= 0:
+        return {}
+    bb, ba = bids[0], asks[0]
+    cov = min((mid - min(b[0] for b in bids)) / mid * 100, (max(a[0] for a in asks) - mid) / mid * 100)
+    band = min(0.5, cov)
+    B = sum(p * a for p, a, *_ in bids if p >= mid * (1 - band / 100))
+    A = sum(p * a for p, a, *_ in asks if p <= mid * (1 + band / 100))
+    t5b, t5a = sum(p * a for p, a, *_ in bids[:5]), sum(p * a for p, a, *_ in asks[:5])
+    micro = (ba[0] * bb[1] + bb[0] * ba[1]) / (bb[1] + ba[1]) if bb[1] + ba[1] > 0 else mid
+    return {
+        "spread_bps": (ba[0] - bb[0]) / mid * 1e4, "micro_bps": (micro / mid - 1) * 1e4,
+        "band": band, "covered_pct": cov,
+        "obi": (B - A) / (B + A) if B + A > 0 else None,
+        "obi_top5": (t5b - t5a) / (t5b + t5a) if t5b + t5a > 0 else None,
+        "bid_depth": B, "ask_depth": A,
+    }
+
+
+def trade_flow(trades):
+    """Доля покупок по агрессору (тейкеру) среди последних сделок."""
+    if not trades:
+        return {}
+    buy = sell = 0.0
+    for t in trades:
+        cost = t.get("cost") or (t["price"] * t["amount"])
+        if t.get("side") == "buy":
+            buy += cost
+        else:
+            sell += cost
+    tot = buy + sell
+    ts = [t["timestamp"] for t in trades if t.get("timestamp")]
+    return {"buy_share": buy / tot if tot > 0 else None, "n_trades": len(trades),
+            "window_s": (max(ts) - min(ts)) / 1000 if ts else 0.0}
+
+
+def micro_snapshot(ex, symbol):
+    sn = {}
+    try:
+        book = ex.fetch_order_book(symbol, 200)
+        if book.get("bids") and book.get("asks"):
+            mid = (book["bids"][0][0] + book["asks"][0][0]) / 2
+            sn.update(book_features(book, mid))
+            sn["book"], sn["raw"], sn["mid"] = analyze_book(book, mid), book, mid
+    except Exception as e:
+        log(f"стакан {symbol} недоступен: {str(e)[:80]}")
+    try:
+        sn.update(trade_flow(ex.fetch_trades(symbol, limit=500)))
+    except Exception as e:
+        log(f"сделки {symbol} недоступны: {str(e)[:80]}")
+    return sn
+
+
+def micro_line(sn):
+    if not sn:
+        return ""
+    parts = []
+    if sn.get("obi") is not None:
+        o = sn["obi"]
+        lab = "покупатели" if o >= 0.1 else "продавцы" if o <= -0.1 else "баланс"
+        parts.append(f"OBI ±{sn['band']:.2f}% {o:+.2f} ({lab})")
+    if sn.get("spread_bps") is not None:
+        parts.append(f"спред {sn['spread_bps']:.1f} бп")
+    if sn.get("micro_bps") is not None:
+        parts.append(f"микроцена {sn['micro_bps']:+.1f} бп")
+    if sn.get("buy_share") is not None:
+        parts.append(f"поток: {sn['buy_share'] * 100:.0f}% покупок ({sn['n_trades']} сделок, {sn['window_s']:.0f} с)")
+    return "Стакан и поток: " + " | ".join(parts) if parts else ""
+
+
+def obi_supports(sn, d):
+    """True/False/None: поддерживает ли стакан направление d (+1 лонг, -1 шорт)."""
+    if not sn or sn.get("obi") is None:
+        return None
+    return d * sn["obi"] >= OBI_MIN
+
+
+# ----------------------------- журнал микроструктуры (для будущей проверки) -----------------------------
+MICRO_LOCK = threading.Lock()
+
+
+def micro_log_event(s, sn):
+    if not MICRO_ON or not sn or sn.get("obi") is None:
+        return
+    rec = {"id": secrets.token_hex(4), "ts": int(time.time()), "symbol": s["symbol"], "dir": s["dir"],
+           "kind": s.get("kind", "setup"), "price": s["entry"], "obi": sn.get("obi"), "obi_top5": sn.get("obi_top5"),
+           "band": sn.get("band"), "spread_bps": sn.get("spread_bps"), "micro_bps": sn.get("micro_bps"),
+           "buy_share": sn.get("buy_share"), "r1h": None, "r4h": None}
+    try:
+        with MICRO_LOCK, open(MICRO_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("журнал микроструктуры:", str(e)[:80])
+
+
+def micro_load():
+    try:
+        with MICRO_LOCK, open(MICRO_LOG, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        log("журнал микроструктуры:", str(e)[:80])
+        return []
+
+
+def micro_resolve(ex):
+    """Дописывает исходы (доходность по направлению сигнала через 1 и 4 часа) в журнал."""
+    recs = micro_load()
+    now, changed, prices = time.time(), False, {}
+    for rec in recs:
+        for key, secs in (("r1h", 3600), ("r4h", 4 * 3600)):
+            if rec.get(key) is None and now - rec["ts"] >= secs:
+                try:
+                    if rec["symbol"] not in prices:
+                        prices[rec["symbol"]] = float(ex.fetch_ticker(rec["symbol"])["last"])
+                    rec[key] = rec["dir"] * (prices[rec["symbol"]] / rec["price"] - 1) * 100
+                    changed = True
+                except Exception:
+                    pass
+    if changed:
+        try:
+            tmp = MICRO_LOG + ".tmp"
+            with MICRO_LOCK, open(tmp, "w", encoding="utf-8") as f:
+                for rec in recs:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                os.replace(tmp, MICRO_LOG)
+        except Exception as e:
+            log("журнал микроструктуры (запись):", str(e)[:80])
+
+
+def micro_stats_text():
+    recs = [x for x in micro_load() if x.get("obi") is not None]
+    done = [x for x in recs if x.get("r4h") is not None]
+    head = [f"📊 Журнал микроструктуры: событий {len(recs)}, с исходом через 4 ч: {len(done)}"]
+    if len(done) < 30:
+        head.append("Слишком мало для выводов (нужно хотя бы 100 событий с исходом). Журнал пополняется сам с каждым "
+                    "сигналом. Внимание: на Render файл стирается при деплое, для накопления нужен постоянный диск "
+                    "(переменная MICRO_LOG=/data/micro_log.jsonl).")
+        return "\n".join(head)
+
+    def row(name, grp):
+        if len(grp) < 5:
+            return f"{name}: n={len(grp)} (мало)"
+        r1 = [x["r1h"] for x in grp if x.get("r1h") is not None]
+        r4 = np.array([x["r4h"] for x in grp])
+        se = r4.std(ddof=1) / np.sqrt(len(r4))
+        return (f"{name}: n={len(grp)}, через 4ч {r4.mean():+.2f}%±{se:.2f}, в плюсе {100 * (r4 > 0).mean():.0f}%"
+                + (f", через 1ч {np.mean(r1):+.2f}%" if r1 else ""))
+
+    out = head + ["Доходность в направлении сигнала (без комиссий):"]
+    out.append(row("OBI за сигнал (≥ +0.10)", [x for x in done if x["dir"] * x["obi"] >= 0.10]))
+    out.append(row("OBI нейтральный", [x for x in done if abs(x["obi"]) < 0.10]))
+    out.append(row("OBI против сигнала (≤ −0.10)", [x for x in done if x["dir"] * x["obi"] <= -0.10]))
+    bs = [x for x in done if x.get("buy_share") is not None]
+    if len(bs) >= 20:
+        out.append(row("поток за сигнал", [x for x in bs if (x["buy_share"] - 0.5) * x["dir"] >= 0.05]))
+        out.append(row("поток против сигнала", [x for x in bs if (x["buy_share"] - 0.5) * x["dir"] <= -0.05]))
+    out.append("Разница между строками меньше 2 погрешностей это шум. Фильтр USE_OBI=1 имеет смысл включать только "
+               "если «за сигнал» заметно лучше «против» при достаточном числе событий.")
+    return "\n".join(out)
+
+
+# ----------------------------- карточки: подписи и графики -----------------------------
+def caption_sweep(s, sn=None):
+    base = s["symbol"].split("/")[0]
+    lines = [
+        f"{'🟢' if s['dir'] == 1 else '🔴'} {base} {s['side']}: снятие ликвидности | балл {s['score']}/4",
+        s["why"],
+        f"Вход ~{s['entry']:.6g} | стоп {s['stop']:.6g} ({s['stop_pct']:.2f}%)",
+        f"Цели: {s['tp1']:.6g} (2R), {s['tp2']:.6g} (3R) | объём при риске {RISK_PCT:g}%: {s['qty']:.6g} {base}",
+        f"Сегодня {s['day_ref']:+.1f}% | диапазон 24ч {s['range24']:.1f}% | объём свечи x{s['rvol']:.1f}",
+    ]
+    ml = micro_line(sn)
+    if ml:
+        lines.append(ml)
+        sup = obi_supports(sn, s["dir"])
+        if sup is not None:
+            lines.append("Стакан " + ("поддерживает" if sup else "НЕ поддерживает") + " направление.")
+    lines.append("⚠️ Не подтверждено бэктестом (проверьте /sweep). Стоп-ордер на бирже обязателен.")
+    return "\n".join(lines)[:1000]
+
+
+def caption_signal(s, sn=None):
+    lines = fmt(s).split("\n")
+    ml = micro_line(sn)
+    if ml:
+        lines.insert(-1, ml)
+    return "\n".join(lines)[:1000]
+
+
+def chart_levels_from(df1h, price, extra=None, k=2):
+    i = len(df1h) - 1
+    a1 = float(df1h["atr"].iloc[-1])
+    lv = find_levels(df1h["high"].values, df1h["low"].values, df1h["ts"].values, i, a1, price)
+    near = []
+    for side in ("up", "down"):
+        near += sorted([x for x in lv if x["side"] == side], key=lambda x: abs(x["price"] - price))[:k]
+    if extra is not None and all(abs(extra["price"] - x["price"]) > 1e-12 for x in near):
+        near.append(extra)
+    return near
+
+
+def build_signal_chart(s, ctx, sn):
+    book = (sn or {}).get("book")
+    prof = None
+    if book and book.get("range_pct", 0) >= 0.1:
+        prof = depth_profile(sn["raw"], sn["mid"], book["range_pct"])
+    levels = chart_levels_from(ctx["df1h"], s["entry"], s.get("level"))
+    sweep = {"extreme": s["extreme"], "dir": s["dir"]} if s.get("kind") == "sweep" else None
+    base = s["symbol"].split("/")[0]
+    title = f"{base}/USDT 15м (UTC) | сегодня {s['day_ref']:+.1f}%" + (
+        f" | OBI {sn['obi']:+.2f}" if sn and sn.get("obi") is not None else "")
+    return make_chart(s["symbol"], ctx["df15"], levels, s["entry"], s["stop"], [s["tp1"], s["tp2"]], sweep, prof,
+                      (book or {}).get("walls"), title)
+
+
+def format_radar(c, sn=None):
+    base = c["symbol"].split("/")[0]
+    lines = [f"📡 {base}: цена подходит к скоплению стопов",
+             f"Цена {c['price']:.6g} | сегодня {c['day_ref']:+.1f}% | диапазон 24ч {c['range24']:.1f}%"]
+    for L in c["levels"]:
+        up = L["side"] == "up"
+        lines.append(f"{'↑ Выше' if up else '↓ Ниже'}: {L['price']:.6g} ({'+' if up else '-'}{L['dist_pct']:.2f}%, "
+                     f"{L['dist_atr']:.1f} ATR 1ч): {level_label(L)}")
+    book = (sn or {}).get("book")
+    if book:
+        if not book["walls"]:
+            lines.append(f"Стакан: глубины API хватает на ±{book['covered_pct']:.2f}% от цены, стен не видно.")
+        else:
+            for side, w in book["walls"].items():
+                flag = "СТЕНА" if w["mult"] >= WALL_MULT and w["notional"] >= WALL_MIN_USDT else "крупнейшие заявки"
+                lines.append(f"{'BID' if side == 'bid' else 'ASK'} {flag}: {w['price']:.6g} ({'+' if side == 'ask' else '-'}{w['dist_pct']:.2f}%), "
+                             f"≈{_fmt_usd(w['notional'])} USDT, x{w['mult']:.1f} от обычного")
+    ml = micro_line(sn)
+    if ml:
+        lines.append(ml)
+    lines.append("Над верхним уровнем обычно стоят стопы шортов, под нижним стопы лонгов. Это контекст, а не сигнал: "
+                 "у уровня цену могут развернуть или пробить, стены часто снимают. Вход по снятию: см. /sweep.")
+    return "\n".join(lines)[:1000]
+
+
+def build_radar_chart(c, sn):
+    book = (sn or {}).get("book")
+    prof = None
+    if book and book.get("range_pct", 0) >= 0.1:
+        prof = depth_profile(sn["raw"], sn["mid"], book["range_pct"])
+    ctx = c["_ctx"]
+    levels = chart_levels_from(ctx["df1h"], c["price"], None)
+    base = c["symbol"].split("/")[0]
+    title = f"{base}/USDT 15м (UTC) | сегодня {c['day_ref']:+.1f}%" + (
+        f" | OBI {sn['obi']:+.2f}" if sn and sn.get("obi") is not None else "")
+    return make_chart(c["symbol"], ctx["df15"], levels, None, None, (), None, prof, (book or {}).get("walls"), title)
+
+
+def send_radar(ex):
+    if not RADAR_ON or not RADAR_CANDS:
+        return
+    now = time.time()
+    picks = []
+    for c in sorted(RADAR_CANDS, key=lambda c: (-c["strength"], c["dist_atr"])):
+        base = c["symbol"].split("/")[0]
+        if MUTED.get(base, 0) > now or now - RADAR_SENT.get(c["symbol"], 0) < RADAR_COOLDOWN_H * 3600:
+            continue
+        ls = LAST_SIGNAL.get(c["symbol"])
+        if ls and now - ls[1] < 3600:
+            continue  # по монете только что был сигнал
+        picks.append(c)
+        if len(picks) >= RADAR_MAX_PER_SCAN:
+            break
+    for c in picks:
+        sn = micro_snapshot(ex, c["symbol"]) if MICRO_ON else {}
+        RADAR_SENT[c["symbol"]] = now
+        base = c["symbol"].split("/")[0]
+        png = build_radar_chart(c, sn) if CHARTS else None
+        send_card(format_radar(c, sn), png, [[(f"🔕 Не показывать {base} 24ч", f"m|{base}")]])
+        time.sleep(0.5)
+
+
 def get_scan_universe(ex):
     """Динамический список «монет в игре»: все USDT-перпетуалы с достаточным оборотом и заметным
     диапазоном за 24ч (стоящие на месте не сканируем). Обновляется на каждом скане одним запросом."""
@@ -487,6 +1227,7 @@ def scan_once(ex, symbols, seen, deadline=None):
             return [], 0
 
     found, errors, scanned = [], 0, 0
+    RADAR_CANDS.clear()
     for sym in symbols:
         if deadline and time.time() > deadline:
             log(f"Лимит времени скана: проверено {scanned} из {len(symbols)}")
@@ -502,6 +1243,24 @@ def scan_once(ex, symbols, seen, deadline=None):
         t1h = htf_trend(df1h)
         reg = regime_now(df1h)
         r = df15.iloc[-1]
+        if RADAR_ON:
+            try:
+                cand = radar_candidate(sym, df1h, df15)
+                if cand:
+                    RADAR_CANDS.append(cand)
+            except Exception as e:
+                log(f"радар {sym}: {str(e)[:80]}")
+        if SWEEP_ON:
+            try:
+                sw = sweep_signal(sym, df1h, df15, t1h, reg)
+                if sw:
+                    key = (sym, "sweep", sw["dir"], int(r.ts))
+                    if key not in seen:
+                        seen.add(key)
+                        sw["_ctx"] = {"df15": df15.tail(110).copy(), "df1h": df1h}
+                        found.append(sw)
+            except Exception as e:
+                log(f"снятие ликвидности {sym}: {str(e)[:80]}")
         for side in (1, -1):
             for name, score, why in check_signals(df15, t1h, btc_trend, side):
                 if score < MIN_SCORE:
@@ -512,7 +1271,9 @@ def scan_once(ex, symbols, seen, deadline=None):
                 if key in seen:
                     continue
                 seen.add(key)
-                found.append(build_signal(sym, side, name, score, why, r, reg))
+                sig = build_signal(sym, side, name, score, why, r, reg)
+                sig["_ctx"] = {"df15": df15.tail(110).copy(), "df1h": df1h}
+                found.append(sig)
     STATE["scanned"] = scanned
     found.sort(key=lambda s: (s["score"], s["rvol"]), reverse=True)  # сильнее и активнее первыми
     found = enrich_and_filter(ex, found)
@@ -585,8 +1346,12 @@ def scanner_loop():
         f"пауза по монете {COOLDOWN_HOURS:g}ч; не больше {MAX_PER_SCAN} сигналов за скан и {MAX_SAME_DIR} в одну сторону; "
         f"фильтр шторма BTC {'x' + format(STORM_MULT, 'g') if STORM_MULT > 0 else 'выкл'}\n"
         f"Не-крипто активы исключены: {'да' if EXCLUDE_ON else 'нет'}, мин. стоп {MIN_STOP_PCT:g}%, стоп {STOP_MULT:g} ATR\n"
+        f"Вход по снятию ликвидности: {'ВКЛ' if SWEEP_ON else 'выкл'} (прокол уровня стопов и возврат за него; "
+        f"не подтверждено бэктестом, проверьте /sweep). Карточки с графиком: {'ВКЛ' if CHARTS else 'выкл'}; "
+        f"стакан/OBI и поток сделок в карточках: {'ВКЛ' if MICRO_ON else 'выкл'}\n"
+        f"Радар уровней: {'ВКЛ' if RADAR_ON else 'выкл'} (до {RADAR_MAX_PER_SCAN} монет за скан, подход ≤ {RADAR_ATR:g} ATR 1ч)\n"
         f"Позиций под наблюдением: {len(POSITIONS)}\n"
-        f"Команды: /open, /pos, /backtest, /diag, /exp, /exp4h, /status, /help"
+        f"Команды: /open, /pos, /radar, /sweep, /obi, /backtest, /diag, /exp, /exp4h, /status, /help"
     )
 
     while True:
@@ -605,10 +1370,23 @@ def scanner_loop():
                 f"{time.time() - started:.0f} с, сигналов {len(signals)}, ошибок данных {errors}")
 
             for s in signals:
+                ctx = s.pop("_ctx", None)
+                sn = micro_snapshot(ex, s["symbol"]) if MICRO_ON else {}
+                if USE_OBI and obi_supports(sn, s["dir"]) is False:
+                    log(f"Сигнал {s['symbol']} {s['side']} отклонён: стакан против (OBI {sn.get('obi', 0):+.2f})")
+                    continue
                 sid = register_signal(s)
-                if send_telegram(fmt(s), buttons=signal_buttons(sid)):
+                text = caption_sweep(s, sn) if s.get("kind") == "sweep" else caption_signal(s, sn)
+                png = build_signal_chart(s, ctx, sn) if (CHARTS and ctx is not None) else None
+                if send_card(text, png, signal_buttons(sid)):
                     STATE["signals_sent"] += 1
+                micro_log_event(s, sn)
                 time.sleep(0.5)
+
+            try:
+                send_radar(ex)
+            except Exception as e:
+                log("радар:", str(e)[:100])
 
             if errors > max(len(symbols), 1) * 0.5 and time.time() - last_alert > 3600:
                 send_telegram(
@@ -662,6 +1440,9 @@ HELP_TEXT = (
     "  minvol=10 (мин. суточный объём, млн USDT; снижайте, чтобы взять больше монет)\n"
     "  пример: /exp4h 3 60 minvol=10 grid=1\n"
     "Под сигналами и уведомлениями по позициям есть кнопки: ✅ Открыл / 🚫 Пропустить, 🔒 Закрыл / 🔕 Тишина 4ч.\n"
+    "/sweep - бэктест входов на снятии ликвидности (прокол уровня и возврат): /sweep 120 30 [depth=0.1 vol=1.3 buf=0.15 minstop=0.6 rr=2 day=0/1 range=2]\n"
+    "/radar [on|off] - радар: монеты, к которым подходит цена у скоплений стопов (с графиком и стаканом)\n"
+    "/obi - статистика журнала микроструктуры: помогает ли стакан (OBI) и поток сделок\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -1162,8 +1943,13 @@ def handle_alert(pos, ev):
 
 def monitor_loop():
     last_digest = None
+    last_resolve = 0
     while True:
         try:
+            if MICRO_ON and time.time() - last_resolve > 600:
+                last_resolve = time.time()
+                with MON_LOCK:
+                    micro_resolve(get_mon_ex())
             with POS_LOCK:
                 items = list(POSITIONS.values())
             for pos in items:
@@ -1411,6 +2197,9 @@ def handle_callback(cb):
         toast = "Пропущено"
     elif kind == "h":
         toast = snooze_position(norm_symbol(arg))
+    elif kind == "m":
+        MUTED[arg.upper()] = time.time() + 24 * 3600
+        toast = f"Не показываю {arg.upper()} 24 ч"
     tg_api("answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": toast[:190]})
     if msg.get("message_id"):  # убираем кнопки, чтобы не нажать дважды
         tg_api("editMessageReplyMarkup", {"chat_id": TG_CHAT, "message_id": msg["message_id"],
@@ -1423,6 +2212,93 @@ def handle_callback(cb):
             send_telegram("Сигнал устарел (после перезапуска бот его не помнит). Добавьте позицию командой /open.")
     elif kind == "c":
         threading.Thread(target=lambda: send_telegram(close_position(norm_symbol(arg))), daemon=True).start()
+
+
+SWEEP_OPT = {  # ключ: (поле, мин, макс); fee/slip в процентах
+    "depth": ("min_depth", 0.0, 3.0),
+    "maxdepth": ("max_depth", 0.2, 6.0),
+    "vol": ("vol_min", 0.0, 10.0),
+    "buf": ("stop_buf", 0.0, 2.0),
+    "dist": ("max_dist", 0.3, 10.0),
+    "minstop": ("min_stop_pct", 0.0, 5.0),
+    "rr": ("rr", 0.5, 6.0),
+    "maxbars": ("max_bars", 8, 400),
+    "range": ("min_range", 0.0, 15.0),
+    "fee": ("fee", 0.0, 0.2),
+    "slip": ("slip", 0.0, 0.5),
+}
+
+
+def parse_sweep_args(args):
+    """'180 30 depth=0.2 vol=1.5 day=0' -> ([180, 30], {...}). ValueError при ошибке."""
+    nums, opts = [], {}
+    off = ("0", "off", "нет", "no", "false")
+    for x in args:
+        if "=" in x:
+            k, v = x.split("=", 1)
+            k = k.lower()
+            if k in SWEEP_OPT:
+                name, lo, hi = SWEEP_OPT[k]
+                val = min(max(float(v.replace(",", ".")), lo), hi)
+                if k in ("fee", "slip"):
+                    val /= 100
+                opts[name] = int(val) if name == "max_bars" else val
+            elif k in ("day", "excl"):
+                opts["day" if k == "day" else "exclude_on"] = v.lower() not in off
+            else:
+                raise ValueError(f"неизвестный параметр {k}")
+        else:
+            nums.append(int(x))
+    return nums, opts
+
+
+def run_sweep_job(days, top, opts):
+    if not BT_LOCK.acquire(blocking=False):
+        send_telegram("⏳ Бэктест или диагностика уже выполняется, дождитесь результата.")
+        return
+    try:
+        try:
+            import backtest_sweep as bs
+            import backtest_v3 as bt
+        except ImportError as e:
+            files = ", ".join(sorted(f for f in os.listdir(".") if f.endswith(".py")))
+            send_telegram(
+                f"❌ Не удалось подключить backtest_sweep или backtest_v3.\nПричина Python: {e}\n"
+                f"Python-файлы рядом со сканером: {files}\nНужен файл backtest_sweep.py в корне репозитория."
+            )
+            return
+        opts = dict(opts or {})
+        exclude_on = opts.pop("exclude_on", EXCLUDE_ON)
+        a = bs.default_args(days, top)
+        for k, v in opts.items():
+            setattr(a, k, v)
+        send_telegram(f"⏳ Тест входов по снятию ликвидности: {days} дн., топ-{top} пар.\n{bs.params_text(a)}\n"
+                      f"Если те же дни/пары уже загружались недавно, данные берутся из памяти, иначе 5-15 минут.")
+        data, btc1h, excluded, cached = _load_backtest_data(bt, days, top, exclude_on)
+        if excluded:
+            send_telegram("Исключены из списка как не-крипто (золото, акции, ETF): " + ", ".join(excluded))
+        _send_blocks(bs.run_sweep_backtest(data, a))
+    except Exception as e:
+        log("Ошибка теста снятия ликвидности:", e)
+        traceback.print_exc()
+        send_telegram(f"❌ Ошибка: {str(e)[:300]}")
+    finally:
+        BT_LOCK.release()
+
+
+def radar_command(args):
+    global RADAR_ON
+    if args and args[0].lower() in ("on", "вкл", "1"):
+        RADAR_ON = True
+    elif args and args[0].lower() in ("off", "выкл", "0"):
+        RADAR_ON = False
+    muted = sorted(k for k, v in MUTED.items() if v > time.time())
+    send_telegram(
+        f"Радар уровней: {'ВКЛ' if RADAR_ON else 'выкл'} (до {RADAR_MAX_PER_SCAN} монет за скан, подход ≤ {RADAR_ATR:g} ATR 1ч, "
+        f"повтор по монете не чаще раза в {RADAR_COOLDOWN_H:g} ч). Скрыто на 24 ч: {', '.join(muted) or 'нет'}.\n"
+        f"Вход по снятию ликвидности: {'ВКЛ' if SWEEP_ON else 'выкл'}. Графики: {'ВКЛ' if CHARTS else 'выкл'}. "
+        f"Фильтр по стакану (USE_OBI): {'ВКЛ' if USE_OBI else 'выкл'}.\nУправление: /radar on или /radar off."
+    )
 
 
 def handle_command(text):
@@ -1454,6 +2330,19 @@ def handle_command(text):
         years = min(max(nums[0], 1.0), 5.0) if len(nums) > 0 else 2.0
         top = int(min(max(nums[1], 5), 100)) if len(nums) > 1 else 30
         threading.Thread(target=run_htf_job, args=(years, top, opts), daemon=True).start()
+    elif cmd == "/radar":
+        radar_command(args)
+    elif cmd == "/obi":
+        threading.Thread(target=lambda: send_telegram(micro_stats_text()), daemon=True).start()
+    elif cmd == "/sweep":
+        try:
+            nums, opts = parse_sweep_args(args)
+        except ValueError as e:
+            send_telegram(f"Не понял параметры ({e}).\n" + HELP_TEXT)
+            return
+        days = min(max(nums[0], 30), 180) if len(nums) > 0 else 120
+        top = min(max(nums[1], 5), 60) if len(nums) > 1 else 30
+        threading.Thread(target=run_sweep_job, args=(days, top, opts), daemon=True).start()
     elif cmd == "/open":
         threading.Thread(target=cmd_open, args=(args,), daemon=True).start()
     elif cmd == "/setstop":
@@ -1489,6 +2378,9 @@ def telegram_commands_loop():
                 {"command": "diag", "description": "Диагностика стратегии"},
                 {"command": "exp", "description": "Эксперимент с параметрами"},
                 {"command": "exp4h", "description": "Тест на старших таймфреймах"},
+                {"command": "sweep", "description": "Тест входов на снятии ликвидности"},
+                {"command": "radar", "description": "Радар уровней и стопов"},
+                {"command": "obi", "description": "Статистика стакана (OBI)"},
                 {"command": "open", "description": "Взять позицию под наблюдение"},
                 {"command": "pos", "description": "Мои позиции: держать или закрывать"},
                 {"command": "setstop", "description": "Обновить стоп позиции"},
