@@ -46,6 +46,10 @@ inflow_scanner_v3_render.py
   MICRO            1 = снимок стакана (OBI) и потока сделок в карточках, журнал в MICRO_LOG
   USE_OBI          1 = отклонять сигналы, против которых стакан (не проверено; по умолчанию 0)
   CHARTS           1 = карточки с графиком (нужен matplotlib)      (по умолчанию 1)
+  SMC / SWING_W / STRUCT_W  структура 1ч в карточке и окна свингов (по умолчанию 1, 3, 5)
+  SWEEP_REQUIRE_STRUCT / SWEEP_REQUIRE_OTE  снятие только по структуре 1ч / из зоны OTE (не проверено, 0)
+  FEE_BPS / EXEC_MAX_SLIP_R / EXEC_SKIP  комиссия, допустимое проскальзывание в R, пропуск дорогого исполнения
+  PAPER / PAPER_LOG  бумажное исполнение и путь к журналу (по умолчанию 1 и paper_log.jsonl)
   PORT             Render задаёт сам
 
 Режим, фандинг и OI ВСЕГДА показываются в сообщении как справка. Фильтры по ним
@@ -136,6 +140,17 @@ MICRO_LOG = os.getenv("MICRO_LOG", "micro_log.jsonl")
 USE_OBI = os.getenv("USE_OBI", "0").strip() == "1"             # отсеивать сигналы, против которых стакан (не проверено)
 OBI_MIN = float(os.getenv("OBI_MIN", "0"))
 CHARTS = os.getenv("CHARTS", "1").strip() == "1"
+# Рыночная структура и исполнение по стакану
+SMC_ON = os.getenv("SMC", "1").strip() == "1"                  # BOS/CHoCH, OTE, FVG, ордер-блоки в карточке
+SWING_W = int(os.getenv("SWING_W", "3"))                       # окно свинга для уровней ликвидности (баров слева/справа)
+STRUCT_W = int(os.getenv("STRUCT_W", "5"))                     # окно свинга для рыночной структуры на 1ч
+SWEEP_REQUIRE_STRUCT = os.getenv("SWEEP_REQUIRE_STRUCT", "0").strip() == "1"  # снятие только по структуре 1ч (не проверено)
+SWEEP_REQUIRE_OTE = os.getenv("SWEEP_REQUIRE_OTE", "0").strip() == "1"        # снятие только из зоны OTE (не проверено)
+FEE_BPS = float(os.getenv("FEE_BPS", "5.5"))                   # комиссия taker за сторону, б.п.
+EXEC_MAX_SLIP_R = float(os.getenv("EXEC_MAX_SLIP_R", "0.10"))  # допустимое проскальзывание входа+стопа, в R
+EXEC_SKIP = os.getenv("EXEC_SKIP", "0").strip() == "1"         # 1 = не слать сигналы, где исполнение по стакану слишком дорого
+PAPER_ON = os.getenv("PAPER", "1").strip() == "1"              # бумажное исполнение: журнал сигналов с исходами
+PAPER_LOG = os.getenv("PAPER_LOG", "paper_log.jsonl")
 
 STATE = {
     "started": time.time(),
@@ -595,7 +610,7 @@ def radar_candidate(sym, df1h, df15):
     price = float(df15["close"].iloc[-1])
     if a1 <= 0 or len(df15) < 6:
         return None
-    near = nearest_levels(find_levels(h, l, ts, i, a1, price), price, a1)
+    near = nearest_levels(find_levels(h, l, ts, i, a1, price, w=SWING_W), price, a1)
     mom = price - float(df15["close"].iloc[-5])  # движение за последний час
     out = []
     if near["up"] and near["up"]["dist_atr"] <= RADAR_ATR and mom > 0:
@@ -673,7 +688,7 @@ def depth_profile(book, mid, rng_pct, buckets=20):
     return out
 
 
-def make_chart(sym, df, levels=(), entry=None, stop=None, tps=(), sweep=None, profile=None, walls=None, title=""):
+def make_chart(sym, df, levels=(), entry=None, stop=None, tps=(), sweep=None, profile=None, walls=None, title="", zones=()):
     """PNG с 15м свечами за сутки, уровнями ликвидности, входом/стопом/целями, меткой снятия и профилем стакана.
     Возвращает bytes или None (если matplotlib недоступен или произошла ошибка)."""
     try:
@@ -716,6 +731,12 @@ def make_chart(sym, df, levels=(), entry=None, stop=None, tps=(), sweep=None, pr
             ax.text(n - 0.5, L["price"], f" {level_label(L)}  {L['price']:.6g}", color=col, fontsize=8,
                     ha="right", va="bottom", bbox=dict(facecolor=bg, edgecolor="none", alpha=0.7, pad=1))
             ys.append(L["price"])
+        zcol = {"OTE": "#ffd54f", "FVG": "#4fc3f7", "OB": "#ce93d8"}
+        for z in zones:
+            col = zcol.get(z["kind"], "#b0bec5")
+            ax.axhspan(z["bottom"], z["top"], color=col, alpha=0.14, linewidth=0)
+            ax.text(n + 0.5, (z["top"] + z["bottom"]) / 2, f"{z['kind']}", color=col, fontsize=8, ha="right", va="center")
+            ys += [z["top"], z["bottom"]]
         if entry is not None:
             ax.axhline(entry, color="#ffffff", linewidth=1.2)
             ax.text(0.2, entry, f" вход {entry:.6g}", color="#ffffff", fontsize=8, va="bottom")
@@ -841,7 +862,7 @@ def sweep_signal(sym, df1h, df15, t1h, reg=0):
     atr15, prev_close = float(r["atr"]), float(prev["close"])
     if a1 <= 0 or atr15 <= 0:
         return None
-    levels = [L for L in find_levels(h1, l1, ts1, i1, a1, prev_close) if abs(L["price"] - prev_close) / a1 <= SWEEP_MAX_DIST]
+    levels = [L for L in find_levels(h1, l1, ts1, i1, a1, prev_close, w=SWING_W) if abs(L["price"] - prev_close) / a1 <= SWEEP_MAX_DIST]
     if not levels:
         return None
     since = ts1[i1] + 3_600_000
@@ -865,6 +886,17 @@ def sweep_signal(sym, df1h, df15, t1h, reg=0):
     stop_pct = 100 * dist / entry
     if SWEEP_MIN_STOP_PCT > 0 and stop_pct < SWEEP_MIN_STOP_PCT:
         return None
+    smc = None
+    if SMC_ON:
+        try:
+            c1v, o1v = df1h["close"].values, df1h["open"].values
+            ms = market_structure(h1, l1, c1v, STRUCT_W)
+            smc = smc_flags(o1v, h1, l1, c1v, ms, i1, a1, df15["open"].values, df15["high"].values, df15["low"].values,
+                            df15["close"].values, len(df15) - 1, atr15, d, entry)
+        except Exception as e:
+            log(f"структура {sym}: {str(e)[:80]}")
+    if smc and ((SWEEP_REQUIRE_STRUCT and not smc["struct"]) or (SWEEP_REQUIRE_OTE and not smc["in_ote"])):
+        return None
     L = cand["level"]
     score, why = 1, [f"снят уровень {L['price']:.6g} ({level_label(L)}): прокол {cand['depth_atr']:.1f} ATR, "
                      f"свеча закрылась обратно {'под' if d == -1 else 'над'} уровнем"]
@@ -885,7 +917,7 @@ def sweep_signal(sym, df1h, df15, t1h, reg=0):
         "score": score, "why": "; ".join(why), "entry": entry, "stop": stop,
         "tp1": entry + d * 2 * dist, "tp2": entry + d * 3 * dist, "qty": (BALANCE * RISK_PCT / 100) / dist,
         "ts": int(r["ts"]), "rvol": cand["rvol"], "day_ref": float(r["day_ref"]), "range24": float(r["range24"]),
-        "stop_pct": stop_pct, "extreme": cand["extreme"], "level": L, "depth_atr": cand["depth_atr"],
+        "stop_pct": stop_pct, "extreme": cand["extreme"], "level": L, "depth_atr": cand["depth_atr"], "smc": smc,
     }
 
 
@@ -1056,38 +1088,438 @@ def micro_stats_text():
     return "\n".join(out)
 
 
-# ----------------------------- карточки: подписи и графики -----------------------------
-def caption_sweep(s, sn=None):
-    base = s["symbol"].split("/")[0]
-    lines = [
-        f"{'🟢' if s['dir'] == 1 else '🔴'} {base} {s['side']}: снятие ликвидности | балл {s['score']}/4",
-        s["why"],
-        f"Вход ~{s['entry']:.6g} | стоп {s['stop']:.6g} ({s['stop_pct']:.2f}%)",
-        f"Цели: {s['tp1']:.6g} (2R), {s['tp2']:.6g} (3R) | объём при риске {RISK_PCT:g}%: {s['qty']:.6g} {base}",
-        f"Сегодня {s['day_ref']:+.1f}% | диапазон 24ч {s['range24']:.1f}% | объём свечи x{s['rvol']:.1f}",
-    ]
+# ----------------------------- рыночная структура (BOS/CHoCH), OTE, FVG, ордер-блоки -----------------------------
+def market_structure(high, low, close, w=5):
+    """Структура рынка по закрытым свечам БЕЗ заглядывания вперёд: свинг подтверждается через w баров после
+    формирования, пробой засчитывается по ЗАКРЫТИЮ свечи за последним подтверждённым свингом. Пробой по тренду
+    это BOS, против прежнего тренда это CHoCH. Для каждого бара: trend (+1/-1/0), последнее событие и
+    «внешний диапазон» (последний ход тренда) с долей отката frac (0 = у конца хода, 1 = вернулись в его начало)."""
+    n = len(close)
+    sh, sl = swing_flags(high, low, w)
+    out = {"trend": np.zeros(n, dtype=int), "ev_dir": np.zeros(n, dtype=int), "ev_kind": np.zeros(n, dtype=int),
+           "ev_bar": np.full(n, -1), "frac": np.full(n, np.nan), "rng_lo": np.full(n, np.nan),
+           "rng_hi": np.full(n, np.nan), "events": []}
+    swings, last_h, last_l = [], None, None
+    cur, ev = 0, (0, 0, -1)
+    for k in range(n):
+        s = k - w
+        if s >= w:
+            if sh[s]:
+                swings.append((s, "h", float(high[s])))
+                last_h = (float(high[s]), s)
+            if sl[s]:
+                swings.append((s, "l", float(low[s])))
+                last_l = (float(low[s]), s)
+        if last_h is not None and close[k] > last_h[0]:
+            kind = 2 if cur == -1 else 1
+            starts = [x for x in swings[-40:] if x[1] == "l" and x[0] < last_h[1]]
+            out["events"].append({"bar": k, "dir": 1, "kind": kind, "swing_idx": last_h[1],
+                                  "leg_start": starts[-1][0] if starts else None})
+            cur, ev, last_h = 1, (1, kind, k), None
+        elif last_l is not None and close[k] < last_l[0]:
+            kind = 2 if cur == 1 else 1
+            starts = [x for x in swings[-40:] if x[1] == "h" and x[0] < last_l[1]]
+            out["events"].append({"bar": k, "dir": -1, "kind": kind, "swing_idx": last_l[1],
+                                  "leg_start": starts[-1][0] if starts else None})
+            cur, ev, last_l = -1, (-1, kind, k), None
+        out["trend"][k] = cur
+        out["ev_dir"][k], out["ev_kind"][k], out["ev_bar"][k] = ev
+        recent = swings[-40:]
+        if cur == -1:
+            lows = [x for x in recent if x[1] == "l"]
+            if lows:
+                hs = [x for x in recent if x[1] == "h" and x[0] < lows[-1][0]]
+                if hs and hs[-1][2] > lows[-1][2]:
+                    lo_, hi_ = lows[-1][2], hs[-1][2]
+                    out["rng_lo"][k], out["rng_hi"][k] = lo_, hi_
+                    out["frac"][k] = (close[k] - lo_) / (hi_ - lo_)
+        elif cur == 1:
+            highs = [x for x in recent if x[1] == "h"]
+            if highs:
+                ls = [x for x in recent if x[1] == "l" and x[0] < highs[-1][0]]
+                if ls and highs[-1][2] > ls[-1][2]:
+                    lo_, hi_ = ls[-1][2], highs[-1][2]
+                    out["rng_lo"][k], out["rng_hi"][k] = lo_, hi_
+                    out["frac"][k] = (hi_ - close[k]) / (hi_ - lo_)
+    return out
+
+
+def ote_zone(ms, i, d, f1=0.55, f2=0.79):
+    """Цены зоны OTE (откат 55-79% внешнего хода) для направления сделки d, если структура по сделке."""
+    if ms["trend"][i] != d or np.isnan(ms["rng_lo"][i]):
+        return None
+    lo, hi = float(ms["rng_lo"][i]), float(ms["rng_hi"][i])
+    if d == 1:
+        return {"top": hi - f1 * (hi - lo), "bottom": hi - f2 * (hi - lo)}
+    return {"top": lo + f2 * (hi - lo), "bottom": lo + f1 * (hi - lo)}
+
+
+def fvg_zones(o, h, l, c, i, atr_i, lookback=96, min_gap_atr=0.1):
+    """Неотработанные ценовые разрывы (дисбаланс из трёх свечей): цена в них ещё не возвращалась."""
+    zones = []
+    for k in range(max(0, i - lookback), i - 1):
+        if l[k + 2] > h[k] and l[k + 2] - h[k] >= min_gap_atr * atr_i and c[k + 1] > o[k + 1]:
+            top, bot = float(l[k + 2]), float(h[k])
+            if k + 3 > i or l[k + 3:i + 1].min() > top:
+                zones.append({"dir": 1, "top": top, "bottom": bot, "idx": k + 2})
+        elif h[k + 2] < l[k] and l[k] - h[k + 2] >= min_gap_atr * atr_i and c[k + 1] < o[k + 1]:
+            top, bot = float(l[k]), float(h[k + 2])
+            if k + 3 > i or h[k + 3:i + 1].max() < bot:
+                zones.append({"dir": -1, "top": top, "bottom": bot, "idx": k + 2})
+    return zones
+
+
+def order_blocks(o, h, l, c, ms, i, lookback=200):
+    """Упрощённые ордер-блоки (эвристика): последняя встречная свеча перед ходом, который пробил структуру.
+    Для роста это медвежья свеча у начала хода, для падения бычья. Блок жив, пока свеча не закрылась за его краем."""
+    out = []
+    for e in ms["events"]:
+        if e["bar"] > i or e["bar"] < i - lookback or e["leg_start"] is None:
+            continue
+        s0 = e["leg_start"]
+        cand = None
+        for k in range(min(s0 + 1, e["bar"]), max(s0 - 4, -1), -1):
+            if (e["dir"] == 1 and c[k] < o[k]) or (e["dir"] == -1 and c[k] > o[k]):
+                cand = k
+                break
+        if cand is None:
+            continue
+        top, bot = float(h[cand]), float(l[cand])
+        after = c[e["bar"] + 1:i + 1]
+        if len(after) and ((e["dir"] == 1 and after.min() < bot) or (e["dir"] == -1 and after.max() > top)):
+            continue  # блок пробит
+        out.append({"dir": e["dir"], "top": top, "bottom": bot, "idx": cand, "kind": "BOS" if e["kind"] == 1 else "CHoCH"})
+    return out
+
+
+def _nearest_zone(zones, d, price, tol):
+    """Ближайшая зона, поддерживающая сделку d: для лонга зона того же направления не выше цены более чем на tol
+    (и не дальше tol под ней), для шорта наоборот."""
+    best = None
+    for z in zones:
+        if z["dir"] != d:
+            continue
+        gap = (price - z["top"]) if d == 1 else (z["bottom"] - price)  # >0: зона за ценой в нужную сторону
+        if -tol * 0.3 <= gap <= tol:
+            if best is None or gap < best[0]:
+                best = (gap, z)
+    return best[1] if best else None
+
+
+def smc_flags(o1, h1, l1, c1, ms, j, a1, o15, h15, l15, c15, i, a15, d, price, near_atr=1.0):
+    """Контекст рыночной структуры для сделки d на 15м баре i (1ч индекс j закрыт). Чистая функция:
+    одинаково работает в живом сканере и в бэктесте."""
+    tol = near_atr * a1
+    trend = int(ms["trend"][j])
+    frac = float(ms["frac"][j]) if not np.isnan(ms["frac"][j]) else None
+    ote = ote_zone(ms, j, d)
+    in_ote = bool(ote and frac is not None and 0.55 <= frac <= 0.79)
+    fz = _nearest_zone(fvg_zones(o15, h15, l15, c15, i, a15), d, price, tol)
+    ob = _nearest_zone(order_blocks(o1, h1, l1, c1, ms, j), d, price, tol)
+    ev_bars = (j - int(ms["ev_bar"][j])) if ms["ev_bar"][j] >= 0 else None
+    return {"trend": trend, "struct": trend == d, "frac": frac, "in_ote": in_ote, "ote": ote, "fvg": fz, "ob": ob,
+            "event": ("CHoCH" if ms["ev_kind"][j] == 2 else "BOS") if ms["ev_bar"][j] >= 0 else None,
+            "event_dir": int(ms["ev_dir"][j]), "event_bars_ago": ev_bars}
+
+
+def smc_line(f):
+    if not f:
+        return ""
+    tr = {1: "бычья", -1: "медвежья", 0: "не определена"}[f["trend"]]
+    parts = [f"структура 1ч {tr}" + (f" ({f['event']} {f['event_bars_ago']} ч назад)" if f["event"] and f["event_bars_ago"] is not None else "")]
+    if f["struct"] and f["frac"] is not None:
+        parts.append(f"откат {f['frac'] * 100:.0f}%" + (" (в OTE)" if f["in_ote"] else ""))
+    if f["fvg"]:
+        parts.append(f"FVG {f['fvg']['bottom']:.6g}-{f['fvg']['top']:.6g}")
+    if f["ob"]:
+        parts.append(f"ордер-блок {f['ob']['bottom']:.6g}-{f['ob']['top']:.6g}")
+    return "Структура: " + " | ".join(parts)
+
+
+def smc_zones_for_chart(f):
+    z = []
+    if f and f.get("ote"):
+        z.append({"kind": "OTE", "top": f["ote"]["top"], "bottom": f["ote"]["bottom"], "dir": f["trend"]})
+    if f and f.get("fvg"):
+        z.append({"kind": "FVG", **{k: f["fvg"][k] for k in ("top", "bottom", "dir")}})
+    if f and f.get("ob"):
+        z.append({"kind": "OB", **{k: f["ob"][k] for k in ("top", "bottom", "dir")}})
+    return z
+
+
+# ----------------------------- исполнение по стакану (L2): оценка и бумажная торговля -----------------------------
+def walk_book(rows, notional):
+    """Съедаем стакан со стороны, которую «берём» (asks для покупки, bids для продажи), от лучшей цены.
+    Возвращает средневзвешенную цену, исполненную сумму и долю исполнения."""
+    remaining, base, spent, used = float(notional), 0.0, 0.0, 0
+    for row in rows:
+        p, a = row[0], row[1]
+        take = min(p * a, remaining)
+        if take <= 0:
+            continue
+        base += take / p
+        spent += take
+        remaining -= take
+        used += 1
+        if remaining <= 1e-9:
+            break
+    return {"vwap": spent / base if base > 0 else None, "filled": spent,
+            "fill_frac": spent / notional if notional > 0 else 1.0, "levels": used}
+
+
+def _slip_bps(vwap, mid, d, entry=True):
+    """Потери относительно середины стакана в б.п. (положительное значение = хуже)."""
+    if not vwap or mid <= 0:
+        return None
+    return d * (vwap / mid - 1) * 1e4 if entry else d * (1 - vwap / mid) * 1e4
+
+
+def execution_plan(s, sn, notional=None):
+    """Что даст рыночный вход и выход (по стопу) на заданный объём по живому снимку стакана."""
+    raw = (sn or {}).get("raw")
+    if not raw or not raw.get("bids") or not raw.get("asks"):
+        return None
+    mid, d = sn["mid"], s["dir"]
+    notional = notional or s["qty"] * s["entry"]
+    entry_rows, exit_rows = (raw["asks"], raw["bids"]) if d == 1 else (raw["bids"], raw["asks"])
+    e, x = walk_book(entry_rows, notional), walk_book(exit_rows, notional)
+    stop_bps = s["stop_pct"] * 100
+    slip_e, slip_x = _slip_bps(e["vwap"], mid, d, True), _slip_bps(x["vwap"], mid, d, False)
+    plan = {"notional": notional, "mid": mid, "slip_e_bps": slip_e, "slip_x_bps": slip_x, "fill_frac": min(e["fill_frac"], x["fill_frac"]),
+            "entry_vwap": e["vwap"], "exit_vwap": x["vwap"], "spread_bps": sn.get("spread_bps"), "stop_bps": stop_bps,
+            "fee_r": 2 * FEE_BPS / stop_bps if stop_bps > 0 else None}
+    if slip_e is None or slip_x is None or stop_bps <= 0:
+        plan["verdict"], plan["slip_r"] = "нет данных", None
+        return plan
+    plan["slip_r"] = (slip_e + slip_x) / stop_bps
+    if plan["fill_frac"] < 0.999:
+        plan["verdict"] = "объём больше видимой глубины стакана: уменьшите"
+    elif plan["slip_r"] <= EXEC_MAX_SLIP_R:
+        plan["verdict"] = "рыночный вход допустим"
+    else:
+        plan["verdict"] = "рынок дорог: лучше лимитный вход или меньший объём"
+    # максимальный объём, при котором проскальзывание не выше порога
+    lo, hi = 0.0, notional
+    for _ in range(18):
+        mid_n = (lo + hi) / 2
+        ee, xx = walk_book(entry_rows, mid_n), walk_book(exit_rows, mid_n)
+        se, sx = _slip_bps(ee["vwap"], mid, d, True), _slip_bps(xx["vwap"], mid, d, False)
+        ok = se is not None and sx is not None and ee["fill_frac"] > 0.999 and xx["fill_frac"] > 0.999 and (se + sx) / stop_bps <= EXEC_MAX_SLIP_R
+        lo, hi = (mid_n, hi) if ok else (lo, mid_n)
+    plan["max_notional"] = lo
+    return plan
+
+
+def exec_line(plan):
+    if not plan:
+        return ""
+    if plan.get("slip_r") is None:
+        return "Исполнение по стакану: нет данных."
+    txt = (f"Исполнение по стакану (рынок на {plan['notional']:,.0f} USDT): вход ~{plan['slip_e_bps']:.1f} бп, выход по стопу "
+           f"~{plan['slip_x_bps']:.1f} бп = {plan['slip_r']:.2f}R + комиссии {plan['fee_r']:.2f}R → {plan['verdict']}")
+    if plan["verdict"] != "рыночный вход допустим" and plan.get("max_notional"):
+        txt += f"; макс. объём ≈ {plan['max_notional']:,.0f} USDT"
+    return txt
+
+
+# ----------------------------- бумажное исполнение: журнал и исходы -----------------------------
+PAPER_LOCK = threading.Lock()
+
+
+def paper_log_signal(s, sn, plan):
+    """Записываем сигнал с исполнимой ценой. Исходы дописывает paper_resolve по свечам."""
+    if not PAPER_ON or not plan or plan.get("entry_vwap") is None:
+        return
+    rec = {"id": secrets.token_hex(4), "ts": int(time.time()), "bar_ts": s.get("ts"), "symbol": s["symbol"], "dir": s["dir"],
+           "kind": s.get("kind", "setup"), "entry": s["entry"], "stop": s["stop"], "tp1": s["tp1"],
+           "entry_exec": plan["entry_vwap"], "slip_e_bps": plan["slip_e_bps"], "slip_x_bps": plan["slip_x_bps"],
+           "fill_frac": plan["fill_frac"], "spread_bps": plan.get("spread_bps"), "notional": plan["notional"],
+           "reason": None, "r_sig": None, "r_exec": None}
+    try:
+        with PAPER_LOCK, open(PAPER_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("бумажный журнал:", str(e)[:80])
+
+
+def paper_load():
+    try:
+        with PAPER_LOCK, open(PAPER_LOG, encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        log("бумажный журнал:", str(e)[:80])
+        return []
+
+
+def paper_outcome(rec, bars):
+    """Исход по свечам после сигнала: стоп приоритетнее цели (консервативно), горизонт 24 часа.
+    r_sig: по цене сигнала; r_exec: по исполнимой цене стакана с проскальзыванием на выходе по стопу и комиссиями."""
+    d, entry, stop, tp = rec["dir"], rec["entry"], rec["stop"], rec["tp1"]
+    dist = abs(entry - stop)
+    if dist <= 0:
+        return None
+    reason, exit_px = None, None
+    for ts, o, h, l, c in bars[:96]:
+        if (d == 1 and l <= stop) or (d == -1 and h >= stop):
+            reason, exit_px = "стоп", stop
+            break
+        if (d == 1 and h >= tp) or (d == -1 and l <= tp):
+            reason, exit_px = "цель", tp
+            break
+    if reason is None:
+        if len(bars) < 96:
+            return None  # ещё не прошло 24 часа
+        reason, exit_px = "время", bars[95][4]
+    r_sig = d * (exit_px - entry) / dist
+    ex_adj = exit_px * (1 - d * rec["slip_x_bps"] / 1e4) if reason == "стоп" else exit_px  # стоп-маркет платит проскальзывание
+    dist_e = abs(rec["entry_exec"] - stop)
+    r_exec = d * (ex_adj - rec["entry_exec"]) / dist_e - FEE_BPS / 1e4 * (rec["entry_exec"] + ex_adj) / dist_e if dist_e > 0 else None
+    return {"reason": reason, "r_sig": r_sig, "r_exec": r_exec}
+
+
+def paper_resolve(ex):
+    recs = paper_load()
+    changed, now = False, time.time()
+    for rec in recs:
+        if rec.get("r_exec") is not None or now - rec["ts"] < 900:
+            continue
+        try:
+            raw = ex.fetch_ohlcv(rec["symbol"], timeframe="15m", since=int((rec["bar_ts"] or rec["ts"] * 1000) + 900_000), limit=100)
+            bars = [(b[0], b[1], b[2], b[3], b[4]) for b in raw[:-1]] if raw else []  # последняя свеча может быть незакрытой
+            res = paper_outcome(rec, bars) if bars else None
+        except Exception:
+            res = None
+        if res:
+            rec.update(res)
+            changed = True
+    if changed:
+        try:
+            tmp = PAPER_LOG + ".tmp"
+            with PAPER_LOCK, open(tmp, "w", encoding="utf-8") as f:
+                for rec in recs:
+                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                os.replace(tmp, PAPER_LOG)
+        except Exception as e:
+            log("бумажный журнал (запись):", str(e)[:80])
+
+
+def paper_stats_text():
+    recs = paper_load()
+    done = [x for x in recs if x.get("r_exec") is not None]
+    head = [f"📒 Бумажное исполнение: сигналов в журнале {len(recs)}, с исходом {len(done)}"]
+    if recs:
+        sl = [x["slip_e_bps"] + x["slip_x_bps"] for x in recs if x.get("slip_e_bps") is not None]
+        full = [x["fill_frac"] for x in recs if x.get("fill_frac") is not None]
+        if sl:
+            head.append(f"Проскальзывание рыночным входом+стопом: медиана {np.median(sl):.1f} бп, 90-й процентиль {np.percentile(sl, 90):.1f} бп "
+                        f"(в бэктесте заложено {4:.0f} бп на круг). Объём исполняется полностью в {100 * np.mean([f > 0.999 for f in full]):.0f}% случаев.")
+    if len(done) < 20:
+        head.append("Для выводов нужно хотя бы 50-100 сигналов с исходом (24 ч на каждый). Журнал пополняется сам. На Render "
+                    "файл стирается при деплое: для накопления нужен постоянный диск (PAPER_LOG=/data/paper_log.jsonl).")
+        return "\n".join(head)
+    out = head + ["Исход по цели 2R за 24 ч, стоп приоритетнее цели:"]
+    for name, grp in (("все", done), ("снятие ликвидности", [x for x in done if x["kind"] == "sweep"]),
+                      ("остальные сетапы", [x for x in done if x["kind"] != "sweep"])):
+        if len(grp) < 5:
+            out.append(f"{name}: n={len(grp)} (мало)")
+            continue
+        rs, re_ = np.array([x["r_sig"] for x in grp]), np.array([x["r_exec"] for x in grp])
+        se = re_.std(ddof=1) / np.sqrt(len(re_))
+        wr = np.mean([x["reason"] == "цель" for x in grp]) * 100
+        out.append(f"{name}: n={len(grp)}, цель {wr:.0f}%, ср.R по цене сигнала {rs.mean():+.3f}, по исполнимой цене {re_.mean():+.3f}±{se:.3f}")
+    out.append("Разница между «по цене сигнала» и «по исполнимой цене» это реальная стоимость исполнения. Погрешность по сделкам "
+               "без поправки на корреляцию (сигналы в одно время связаны): читайте осторожно. Это не гарантия прибыли.")
+    return "\n".join(out)
+
+
+def cmd_exec(args):
+    """/exec ETH 5000 - сколько стоит исполнить объём в USDT по живому стакану (покупка и продажа)."""
+    try:
+        sym = norm_symbol(args[0])
+        notional = float(args[1].replace(",", ".")) if len(args) > 1 else 5000.0
+    except (IndexError, ValueError):
+        send_telegram("Формат: /exec ETH 5000 (монета и объём в USDT)")
+        return
+    try:
+        with MON_LOCK:
+            ex = get_mon_ex()
+            if not ex.markets:
+                ex.load_markets()
+            if sym not in ex.markets:
+                send_telegram(f"Не нашёл {sym.split('/')[0]} среди USDT-перпетуалов.")
+                return
+            sn = micro_snapshot(ex, sym)
+    except Exception as e:
+        send_telegram(f"❌ Не удалось получить стакан: {str(e)[:150]}")
+        return
+    if not sn.get("raw"):
+        send_telegram("Стакан недоступен.")
+        return
+    mid, raw = sn["mid"], sn["raw"]
+    buy, sell = walk_book(raw["asks"], notional), walk_book(raw["bids"], notional)
+    lines = [f"🔎 {sym.split('/')[0]}: исполнение {notional:,.0f} USDT по живому стакану (середина {mid:.6g})"]
+    for name, w, d, entry in (("Покупка рынком", buy, 1, True), ("Продажа рынком", sell, -1, True)):
+        sl = _slip_bps(w["vwap"], mid, d, True)
+        lines.append(f"{name}: средняя цена {w['vwap']:.6g}, проскальзывание {sl:.1f} бп, исполнено {w['fill_frac'] * 100:.0f}%, уровней {w['levels']}"
+                     if w["vwap"] else f"{name}: стакан пуст")
+    lines.append(f"Спред {sn.get('spread_bps', 0):.1f} бп | глубина стакана в API покрывает ±{sn.get('covered_pct', 0):.2f}% от цены | комиссия taker ~{FEE_BPS:.1f} бп за сторону")
     ml = micro_line(sn)
     if ml:
         lines.append(ml)
-        sup = obi_supports(sn, s["dir"])
-        if sup is not None:
-            lines.append("Стакан " + ("поддерживает" if sup else "НЕ поддерживает") + " направление.")
-    lines.append("⚠️ Не подтверждено бэктестом (проверьте /sweep). Стоп-ордер на бирже обязателен.")
-    return "\n".join(lines)[:1000]
+    lines.append("Для стопа 1% (100 бп) каждые 10 бп проскальзывания это 0.1R. Снимок стакана, а не гарантия исполнения.")
+    send_telegram("\n".join(lines))
 
 
-def caption_signal(s, sn=None):
-    lines = fmt(s).split("\n")
+# ----------------------------- карточки: подписи и графики -----------------------------
+def fit_caption(lines, limit=1000):
+    """Подпись к фото не длиннее лимита Telegram: по одной выбрасываем наименее важные строки
+    (больший приоритет = менее важно; при равенстве сначала последние)."""
+    lines = list(lines)
+    while len("\n".join(l for l, _ in lines)) > limit:
+        cands = [(p, idx) for idx, (_, p) in enumerate(lines) if p > 0]
+        if not cands:
+            break
+        lines.pop(max(cands)[1])
+    return "\n".join(l for l, _ in lines)[:limit]
+
+
+def caption_sweep(s, sn=None, plan=None):
+    base = s["symbol"].split("/")[0]
+    lines = [
+        (f"{'🟢' if s['dir'] == 1 else '🔴'} {base} {s['side']}: снятие ликвидности | балл {s['score']}/4", 0),
+        (s["why"], 1),
+        (f"Вход ~{s['entry']:.6g} | стоп {s['stop']:.6g} ({s['stop_pct']:.2f}%)", 0),
+        (f"Цели: {s['tp1']:.6g} (2R), {s['tp2']:.6g} (3R) | объём при риске {RISK_PCT:g}%: {s['qty']:.6g} {base}", 0),
+        (f"Сегодня {s['day_ref']:+.1f}% | диапазон 24ч {s['range24']:.1f}% | объём свечи x{s['rvol']:.1f}", 2),
+    ]
+    sl = smc_line(s.get("smc"))
+    if sl:
+        lines.append((sl, 2))
     ml = micro_line(sn)
     if ml:
-        lines.insert(-1, ml)
-    return "\n".join(lines)[:1000]
+        sup = obi_supports(sn, s["dir"])
+        lines.append((ml + ("" if sup is None else (". Стакан поддерживает направление." if sup else ". Стакан НЕ поддерживает направление.")), 1))
+    el = exec_line(plan)
+    if el:
+        lines.append((el, 1))
+    lines.append(("⚠️ Не подтверждено бэктестом (/sweep). Стоп-ордер на бирже обязателен.", 0))
+    return fit_caption(lines)
+
+
+def caption_signal(s, sn=None, plan=None):
+    lines = [(l, 0) for l in fmt(s).split("\n")]
+    for t, p in ((micro_line(sn), 1), (exec_line(plan), 1)):
+        if t:
+            lines.insert(len(lines) - 1, (t, p))
+    return fit_caption(lines)
 
 
 def chart_levels_from(df1h, price, extra=None, k=2):
     i = len(df1h) - 1
     a1 = float(df1h["atr"].iloc[-1])
-    lv = find_levels(df1h["high"].values, df1h["low"].values, df1h["ts"].values, i, a1, price)
+    lv = find_levels(df1h["high"].values, df1h["low"].values, df1h["ts"].values, i, a1, price, w=SWING_W)
     near = []
     for side in ("up", "down"):
         near += sorted([x for x in lv if x["side"] == side], key=lambda x: abs(x["price"] - price))[:k]
@@ -1107,7 +1539,7 @@ def build_signal_chart(s, ctx, sn):
     title = f"{base}/USDT 15м (UTC) | сегодня {s['day_ref']:+.1f}%" + (
         f" | OBI {sn['obi']:+.2f}" if sn and sn.get("obi") is not None else "")
     return make_chart(s["symbol"], ctx["df15"], levels, s["entry"], s["stop"], [s["tp1"], s["tp2"]], sweep, prof,
-                      (book or {}).get("walls"), title)
+                      (book or {}).get("walls"), title, zones=smc_zones_for_chart(s.get("smc")))
 
 
 def format_radar(c, sn=None):
@@ -1351,7 +1783,9 @@ def scanner_loop():
         f"стакан/OBI и поток сделок в карточках: {'ВКЛ' if MICRO_ON else 'выкл'}\n"
         f"Радар уровней: {'ВКЛ' if RADAR_ON else 'выкл'} (до {RADAR_MAX_PER_SCAN} монет за скан, подход ≤ {RADAR_ATR:g} ATR 1ч)\n"
         f"Позиций под наблюдением: {len(POSITIONS)}\n"
-        f"Команды: /open, /pos, /radar, /sweep, /obi, /backtest, /diag, /exp, /exp4h, /status, /help"
+        f"Структура 1ч (BOS/CHoCH, OTE, FVG, ордер-блоки) в карточках: {'ВКЛ' if SMC_ON else 'выкл'}; окно свингов {SWING_W}/{STRUCT_W}. "
+        f"Исполнение по стакану: оценка проскальзывания в карточке, бумажный журнал {'ВКЛ' if PAPER_ON else 'выкл'} (реальные ордера бот НЕ отправляет)\n"
+        f"Команды: /open, /pos, /radar, /sweep, /obi, /exec, /paper, /backtest, /diag, /exp, /exp4h, /status, /help"
     )
 
     while True:
@@ -1375,12 +1809,17 @@ def scanner_loop():
                 if USE_OBI and obi_supports(sn, s["dir"]) is False:
                     log(f"Сигнал {s['symbol']} {s['side']} отклонён: стакан против (OBI {sn.get('obi', 0):+.2f})")
                     continue
+                plan = execution_plan(s, sn) if sn and sn.get("raw") else None
+                if EXEC_SKIP and plan and plan.get("slip_r") is not None and plan["verdict"] != "рыночный вход допустим":
+                    log(f"Сигнал {s['symbol']} {s['side']} пропущен: исполнение по стакану дорого ({plan['verdict']})")
+                    continue
                 sid = register_signal(s)
-                text = caption_sweep(s, sn) if s.get("kind") == "sweep" else caption_signal(s, sn)
+                text = caption_sweep(s, sn, plan) if s.get("kind") == "sweep" else caption_signal(s, sn, plan)
                 png = build_signal_chart(s, ctx, sn) if (CHARTS and ctx is not None) else None
                 if send_card(text, png, signal_buttons(sid)):
                     STATE["signals_sent"] += 1
                 micro_log_event(s, sn)
+                paper_log_signal(s, sn, plan)
                 time.sleep(0.5)
 
             try:
@@ -1443,6 +1882,8 @@ HELP_TEXT = (
     "/sweep - бэктест входов на снятии ликвидности (прокол уровня и возврат): /sweep 120 30 [depth=0.1 vol=1.3 buf=0.15 minstop=0.6 rr=2 day=0/1 range=2]\n"
     "/radar [on|off] - радар: монеты, к которым подходит цена у скоплений стопов (с графиком и стаканом)\n"
     "/obi - статистика журнала микроструктуры: помогает ли стакан (OBI) и поток сделок\n"
+    "/exec ETH 5000 - во сколько обойдётся исполнить объём (USDT) по живому стакану: проскальзывание, спред, глубина\n"
+    "/paper - бумажное исполнение: исходы сигналов за 24ч по цене сигнала и по исполнимой цене стакана\n"
     "/status - состояние сканера\n"
     "/help - эта справка"
 )
@@ -1950,6 +2391,8 @@ def monitor_loop():
                 last_resolve = time.time()
                 with MON_LOCK:
                     micro_resolve(get_mon_ex())
+                    if PAPER_ON:
+                        paper_resolve(get_mon_ex())
             with POS_LOCK:
                 items = list(POSITIONS.values())
             for pos in items:
@@ -2226,6 +2669,8 @@ SWEEP_OPT = {  # ключ: (поле, мин, макс); fee/slip в проце�
     "range": ("min_range", 0.0, 15.0),
     "fee": ("fee", 0.0, 0.2),
     "slip": ("slip", 0.0, 0.5),
+    "sw": ("swing_w", 2, 30),        # окно свинга для уровней ликвидности
+    "sws": ("struct_w", 3, 30),      # окно свинга для рыночной структуры (BOS/CHoCH) на 1ч
 }
 
 
@@ -2242,7 +2687,7 @@ def parse_sweep_args(args):
                 val = min(max(float(v.replace(",", ".")), lo), hi)
                 if k in ("fee", "slip"):
                     val /= 100
-                opts[name] = int(val) if name == "max_bars" else val
+                opts[name] = int(val) if name in ("max_bars", "swing_w", "struct_w") else val
             elif k in ("day", "excl"):
                 opts["day" if k == "day" else "exclude_on"] = v.lower() not in off
             else:
@@ -2332,6 +2777,10 @@ def handle_command(text):
         threading.Thread(target=run_htf_job, args=(years, top, opts), daemon=True).start()
     elif cmd == "/radar":
         radar_command(args)
+    elif cmd == "/exec":
+        threading.Thread(target=cmd_exec, args=(args,), daemon=True).start()
+    elif cmd == "/paper":
+        threading.Thread(target=lambda: send_telegram(paper_stats_text()), daemon=True).start()
     elif cmd == "/obi":
         threading.Thread(target=lambda: send_telegram(micro_stats_text()), daemon=True).start()
     elif cmd == "/sweep":
@@ -2381,6 +2830,8 @@ def telegram_commands_loop():
                 {"command": "sweep", "description": "Тест входов на снятии ликвидности"},
                 {"command": "radar", "description": "Радар уровней и стопов"},
                 {"command": "obi", "description": "Статистика стакана (OBI)"},
+                {"command": "exec", "description": "Стоимость исполнения по стакану"},
+                {"command": "paper", "description": "Бумажное исполнение: итоги"},
                 {"command": "open", "description": "Взять позицию под наблюдение"},
                 {"command": "pos", "description": "Мои позиции: держать или закрывать"},
                 {"command": "setstop", "description": "Обновить стоп позиции"},

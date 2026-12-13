@@ -24,10 +24,10 @@ import pandas as pd
 
 try:
     from inflow_scanner_v3_render import (DAY_LONG_MIN, DAY_SHORT_MAX, MIN_DAY_RANGE, add_indicators, find_levels,
-                                          level_bucket, swing_flags, sweep_on_bar)
+                                          level_bucket, market_structure, smc_flags, swing_flags, sweep_on_bar)
 except ImportError:
     from inflow_scanner_v2_render import (DAY_LONG_MIN, DAY_SHORT_MAX, MIN_DAY_RANGE, add_indicators, find_levels,
-                                          level_bucket, swing_flags, sweep_on_bar)
+                                          level_bucket, market_structure, smc_flags, swing_flags, sweep_on_bar)
 
 H = 3_600_000
 DAY = 86_400_000
@@ -37,7 +37,7 @@ def default_args(days=120, top=30):
     return argparse.Namespace(
         days=days, top=top, min_depth=0.1, max_depth=2.0, vol_min=1.3, stop_buf=0.15, max_dist=2.5,
         min_stop_pct=0.6, rr=2.0, max_bars=96, fee=0.00055, slip=0.0002, day=True, min_range=MIN_DAY_RANGE,
-        day_long_min=DAY_LONG_MIN, day_short_max=DAY_SHORT_MAX,
+        day_long_min=DAY_LONG_MIN, day_short_max=DAY_SHORT_MAX, swing_w=3, struct_w=5,
     )
 
 
@@ -46,7 +46,8 @@ def params_text(a):
         f"Параметры: прокол {a.min_depth:g}-{a.max_depth:g} ATR(15м), объём свечи ≥ x{a.vol_min:g}, стоп за хвостом + {a.stop_buf:g} ATR, "
         f"мин. стоп {a.min_stop_pct:g}%, цель {a.rr:g}R, уровень не дальше {a.max_dist:g} ATR(1ч), фильтр дня "
         f"{'вкл' if a.day else 'выкл'} (лонг ≥{a.day_long_min:g}%, шорт ≤{a.day_short_max:g}%), мин. диапазон 24ч {a.min_range:g}%, "
-        f"комиссия {a.fee * 100:.3f}%/сторону, проскальзывание {a.slip * 100:.3f}%/сторону, макс. {a.max_bars} свечей в сделке"
+        f"комиссия {a.fee * 100:.3f}%/сторону, проскальзывание {a.slip * 100:.3f}%/сторону, макс. {a.max_bars} свечей в сделке, "
+        f"окна свингов: уровни {a.swing_w}, структура {a.struct_w}"
     )
 
 
@@ -63,7 +64,9 @@ def collect_sweeps(d15, d1, a, start_ts):
     dayref, rng24 = d15["day_ref"].values, d15["range24"].values
     ts1, h1, l1, c1, at1 = (d1[k].values for k in ("ts", "high", "low", "close", "atr"))
     trend1 = trend_arr(d1)
-    flags = swing_flags(h1, l1)
+    flags = swing_flags(h1, l1, a.swing_w)
+    o1, o15 = d1["open"].values, d15["open"].values
+    ms = market_structure(h1, l1, c1, a.struct_w)
     j_arr = np.searchsorted(ts1 + H, ts15, side="right") - 1  # последняя закрытая часовая к открытию 15м свечи
     p = SimpleNamespace(min_depth=a.min_depth, max_depth=a.max_depth, vol_min=a.vol_min)
     cache, sigs = {}, []
@@ -75,7 +78,7 @@ def collect_sweeps(d15, d1, a, start_ts):
             continue
         lv = cache.get(j)
         if lv is None:
-            lv = find_levels(h1, l1, ts1, j, float(at1[j]), float(c1[j]), flags=flags)
+            lv = find_levels(h1, l1, ts1, j, float(at1[j]), float(c1[j]), flags=flags, w=a.swing_w)
             cache[j] = lv
         prev_close = float(c15[i - 1])
         near = [L for L in lv if abs(L["price"] - prev_close) / at1[j] <= a.max_dist]
@@ -101,8 +104,11 @@ def collect_sweeps(d15, d1, a, start_ts):
         sp = 100 * dist / entry
         if sp < a.min_stop_pct:
             continue
+        f = smc_flags(o1, h1, l1, c1, ms, j, float(at1[j]), o15, h15, l15, c15, i, float(at15[i]), d, entry)
         sigs.append({"i": i, "dir": d, "stop": stop, "aligned": int(trend1[j] == d), "rvol": cand["rvol"],
-                     "strength": cand["strength"], "bucket": level_bucket(cand["level"]), "depth": cand["depth_atr"]})
+                     "strength": cand["strength"], "bucket": level_bucket(cand["level"]), "depth": cand["depth_atr"],
+                     "struct": int(f["struct"]), "ote": int(f["in_ote"]), "fvg": int(f["fvg"] is not None),
+                     "ob": int(f["ob"] is not None)})
     return sigs
 
 
@@ -150,6 +156,10 @@ VARIANTS = {
     "C: объём свечи ≥ x2": lambda s: s["rvol"] >= 2.0,
     "D: сильный уровень": lambda s: s["strength"] >= 3,
     "E: B + C + D": lambda s: s["aligned"] == 1 and s["rvol"] >= 2.0 and s["strength"] >= 3,
+    "F: структура 1ч (BOS/CHoCH) по сделке": lambda s: s["struct"] == 1,
+    "G: откат в зоне OTE 55-79%": lambda s: s["ote"] == 1,
+    "H: рядом FVG или ордер-блок": lambda s: s["fvg"] == 1 or s["ob"] == 1,
+    "I: структура + (OTE или FVG/OB)": lambda s: s["struct"] == 1 and (s["ote"] == 1 or s["fvg"] == 1 or s["ob"] == 1),
 }
 
 
@@ -195,6 +205,43 @@ def criteria(oos, is_):
     if len(is_) and is_["r"].mean() <= 0:
         fails.append("на IS ср.R ≤ 0")
     return fails
+
+
+def placebo_block(per, base, a, reps=5, seed=7):
+    """Контроль: те же сделки, но входы в СЛУЧАЙНЫЕ моменты с тем же направлением и размером стопа. Правило «при
+    касании и стопа, и цели в одной свече засчитывается стоп» консервативно и даёт отрицательное смещение, поэтому
+    сравнивать стратегию нужно с плацебо, а не с нулём. Ценность паттерна это разница до издержек."""
+    rng = np.random.default_rng(seed)
+    pl = []
+    for _ in range(reps):
+        for sym, (d15, sigs, start_ts) in per.items():
+            if not sigs:
+                continue
+            n, ts, c = len(d15), d15["ts"].values, d15["close"].values
+            first = int(np.searchsorted(ts, start_ts))
+            fake = []
+            for s in sigs:
+                i2 = int(rng.integers(max(first, 2), n - 3))
+                dist_pct = abs(c[s["i"]] - s["stop"]) / c[s["i"]]
+                fake.append({**s, "i": i2, "stop": c[i2] * (1 - s["dir"] * dist_pct)})
+            fake.sort(key=lambda x: x["i"])
+            pl += simulate(sym, d15, fake, a)
+    pdf = pd.DataFrame(pl)
+    if pdf.empty or base.empty:
+        return "4) ПЛАЦЕБО: недостаточно сделок."
+    pg, bg = pdf["gross"].values, base["gross"].values
+    se = float(np.sqrt(pg.var(ddof=1) / len(pg) + bg.var(ddof=1) / len(bg))) if len(pg) > 1 and len(bg) > 1 else float("nan")
+    diff = bg.mean() - pg.mean()
+    verdict = ("разница в пределах шума: у паттерна нет заметного преимущества над случайным входом"
+               if abs(diff) < 2 * se else
+               ("паттерн лучше случайного входа" if diff > 0 else "паттерн ХУЖЕ случайного входа"))
+    return (
+        "4) ПЛАЦЕБО (случайные входы с тем же направлением и размером стопа, 5 повторов)\n"
+        f"Плацебо: n={len(pdf)}, ср.R до издержек {pg.mean():+.3f}, WR {100 * (pg > 0).mean():.1f}%\n"
+        f"Стратегия A: n={len(base)}, ср.R до издержек {bg.mean():+.3f}, WR {100 * (bg > 0).mean():.1f}%\n"
+        f"Разница {diff:+.3f}R ± {se:.3f}: {verdict}.\n"
+        "Смещение плацебо от нуля это цена консервативных допущений (стоп приоритетнее цели, проскальзывание)."
+    )
 
 
 def run_sweep_backtest(data, a):
@@ -261,8 +308,10 @@ def run_sweep_backtest(data, a):
         + ", ".join(f"{k} {100 * v:.0f}%" for k, v in reasons.items())
     )
 
+    out.append(placebo_block(per, base, a))
+
     verdicts = []
-    for label in ("A: все снятия", "E: B + C + D"):
+    for label in ("A: все снятия", "E: B + C + D", "I: структура + (OTE или FVG/OB)"):
         df = results[label]
         if df.empty:
             verdicts.append(f"{label}: сделок нет")
@@ -270,7 +319,7 @@ def run_sweep_backtest(data, a):
         fails = criteria(df[df.entry_ts >= split_ts], df[df.entry_ts < split_ts])
         verdicts.append(f"{label}: " + ("✅ критерии OOS пройдены" if not fails else "❌ " + "; ".join(fails)))
     out.append(
-        "4) КРИТЕРИИ (OOS: не менее 100 сделок, ср.R ≥ +0.10, ср.R − 2·SE > 0, PF ≥ 1.3, IS > 0)\n" + "\n".join(verdicts)
+        "5) КРИТЕРИИ (OOS: не менее 100 сделок, ср.R ≥ +0.10, ср.R − 2·SE > 0, PF ≥ 1.3, IS > 0)\n" + "\n".join(verdicts)
         + "\n\nВажно: чем больше вариантов смотришь, тем выше шанс найти случайный «успех», поэтому выбирайте по OOS и "
           "подтверждайте на другом периоде. Стакан (OBI) и поток сделок здесь не проверяются: нет исторических данных, "
           "их эффект накапливает журнал /obi. Это не гарантия прибыли."
