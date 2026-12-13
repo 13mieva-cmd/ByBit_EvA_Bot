@@ -436,6 +436,7 @@ def build_signal(symbol, side, name, score, why, r, reg):
         "tp1": entry + side * 2 * stop_dist,
         "tp2": entry + side * 3 * stop_dist,
         "qty": (BALANCE * RISK_PCT / 100) / stop_dist,
+        "stop_pct": 100 * stop_dist / entry,
         "ts": int(r.ts),
         "rvol": float(r.volume / r.vol_ma) if r.vol_ma else 0.0,
         "day_ref": float(r.day_ref),
@@ -1283,7 +1284,8 @@ def execution_plan(s, sn, notional=None):
     notional = notional or s["qty"] * s["entry"]
     entry_rows, exit_rows = (raw["asks"], raw["bids"]) if d == 1 else (raw["bids"], raw["asks"])
     e, x = walk_book(entry_rows, notional), walk_book(exit_rows, notional)
-    stop_bps = s["stop_pct"] * 100
+    stop_pct = s.get("stop_pct") or (100 * abs(s["entry"] - s["stop"]) / s["entry"])
+    stop_bps = stop_pct * 100
     slip_e, slip_x = _slip_bps(e["vwap"], mid, d, True), _slip_bps(x["vwap"], mid, d, False)
     plan = {"notional": notional, "mid": mid, "slip_e_bps": slip_e, "slip_x_bps": slip_x, "fill_frac": min(e["fill_frac"], x["fill_frac"]),
             "entry_vwap": e["vwap"], "exit_vwap": x["vwap"], "spread_bps": sn.get("spread_bps"), "stop_bps": stop_bps,
@@ -1762,6 +1764,26 @@ def signal_buttons(sid):
     return [[("✅ Открыл", f"o|{sid}"), ("🚫 Пропустить", f"x|{sid}")]]
 
 
+def send_signal_card(ex, s):
+    """Карточка сигнала: микроструктура, план исполнения по стакану, график, кнопки, журналы."""
+    ctx = s.pop("_ctx", None)
+    sn = micro_snapshot(ex, s["symbol"]) if MICRO_ON else {}
+    if USE_OBI and obi_supports(sn, s["dir"]) is False:
+        log(f"Сигнал {s['symbol']} {s['side']} отклонён: стакан против (OBI {sn.get('obi', 0):+.2f})")
+        return
+    plan = execution_plan(s, sn) if sn and sn.get("raw") else None
+    if EXEC_SKIP and plan and plan.get("slip_r") is not None and plan["verdict"] != "рыночный вход допустим":
+        log(f"Сигнал {s['symbol']} {s['side']} пропущен: исполнение по стакану дорого ({plan['verdict']})")
+        return
+    sid = register_signal(s)
+    text = caption_sweep(s, sn, plan) if s.get("kind") == "sweep" else caption_signal(s, sn, plan)
+    png = build_signal_chart(s, ctx, sn) if (CHARTS and ctx is not None) else None
+    if send_card(text, png, signal_buttons(sid)):
+        STATE["signals_sent"] += 1
+    micro_log_event(s, sn)
+    paper_log_signal(s, sn, plan)
+
+
 def scanner_loop():
     ex = getattr(ccxt, EXCHANGE)({"enableRateLimit": True, "options": {"defaultType": "swap"}})
     seen = set()
@@ -1804,22 +1826,17 @@ def scanner_loop():
                 f"{time.time() - started:.0f} с, сигналов {len(signals)}, ошибок данных {errors}")
 
             for s in signals:
-                ctx = s.pop("_ctx", None)
-                sn = micro_snapshot(ex, s["symbol"]) if MICRO_ON else {}
-                if USE_OBI and obi_supports(sn, s["dir"]) is False:
-                    log(f"Сигнал {s['symbol']} {s['side']} отклонён: стакан против (OBI {sn.get('obi', 0):+.2f})")
-                    continue
-                plan = execution_plan(s, sn) if sn and sn.get("raw") else None
-                if EXEC_SKIP and plan and plan.get("slip_r") is not None and plan["verdict"] != "рыночный вход допустим":
-                    log(f"Сигнал {s['symbol']} {s['side']} пропущен: исполнение по стакану дорого ({plan['verdict']})")
-                    continue
-                sid = register_signal(s)
-                text = caption_sweep(s, sn, plan) if s.get("kind") == "sweep" else caption_signal(s, sn, plan)
-                png = build_signal_chart(s, ctx, sn) if (CHARTS and ctx is not None) else None
-                if send_card(text, png, signal_buttons(sid)):
-                    STATE["signals_sent"] += 1
-                micro_log_event(s, sn)
-                paper_log_signal(s, sn, plan)
+                try:
+                    send_signal_card(ex, s)
+                except Exception as e:
+                    log(f"Ошибка карточки {s.get('symbol')}: {e}")
+                    traceback.print_exc()
+                    try:  # запасной вариант: простой текст, чтобы сигнал не пропал
+                        sid = register_signal(s)
+                        if send_telegram(fmt(s), buttons=signal_buttons(sid)):
+                            STATE["signals_sent"] += 1
+                    except Exception as e2:
+                        log("Запасная отправка не удалась:", e2)
                 time.sleep(0.5)
 
             try:
