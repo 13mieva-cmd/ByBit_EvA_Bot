@@ -1,5 +1,5 @@
 """
-inflow_scanner_v4_full.py
+Bot_scanner_.py
 Telegram-сканер сигналов по правилам:
   Тренд H1 → Откат к EMA20 на M15 → Подтверждение → Вход.
 
@@ -59,9 +59,10 @@ PORT = int(os.getenv("PORT", "10000"))
 # Вселенная: ликвидные + активные (ходят) USDT-перпетуалы
 MIN_VOLUME = float(os.getenv("MIN_VOLUME", "10000000"))    # 10 млн USDT суточный объём
 TOP_N = int(os.getenv("TOP_N", "400"))                     # до 300 пар
-MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "0.8")) # мин. |Δ| за 24ч, % — монета «в игре»
-MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.20"))      # мин. ATR%/close на M15
-ADX_MIN = float(os.getenv("ADX_MIN", "18"))  # не торговать боковик
+MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "1.8")) # мин. |Δ| за 24ч — ходят, но не шум
+MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.40"))      # мин. ATR%/close на M15 — отсекаем тихие
+MAX_CHANGE_PCT = float(os.getenv("MAX_CHANGE_PCT", "12.0"))  # макс. |Δ24ч| — отсекаем истощённые пампы/дампы
+ADX_MIN = float(os.getenv("ADX_MIN", "22"))  # сильнее тренд → выше винрейт
 FUNDING_EXTREME = float(os.getenv("FUNDING_EXTREME", "0.0010"))  # 0.10% за 8ч — толпа перегрета
 FUNDING_SCAN_ONLY = os.getenv("FUNDING_SCAN_ONLY", "1").lower() in ("1", "true", "yes", "on")
 FUNDING_EXIT = float(os.getenv("FUNDING_EXIT", "0.0003"))  # выход когда |funding| < 0.03%
@@ -81,13 +82,13 @@ PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 
 
 # Фильтры ложных пробоев (false breakout)
 FB_MAX_SWEEP_ATR = float(os.getenv("FB_MAX_SWEEP_ATR", "1.8"))     # прокол не глубже N×ATR
-FB_MIN_WICK_ATR = float(os.getenv("FB_MIN_WICK_ATR", "0.40"))      # мин. фитиль sweep
+FB_MIN_WICK_ATR = float(os.getenv("FB_MIN_WICK_ATR", "0.45"))      # мин. фитиль sweep — качественнее снятие
 FB_MIN_RECLAIM_ATR = float(os.getenv("FB_MIN_RECLAIM_ATR", "0.25")) # мин. возврат внутрь
 FB_MAX_BARS_AFTER = int(os.getenv("FB_MAX_BARS_AFTER", "4"))       # reclaim не позже N свечей
 FB_REQUIRE_VOL = os.getenv("FB_REQUIRE_VOL", "1").strip() == "1"   # объём на reclaim ≥ avg
 FB_VOL_MULT = float(os.getenv("FB_VOL_MULT", "1.15"))
 FB_REQUIRE_CLOSE_INSIDE = os.getenv("FB_REQUIRE_CLOSE_INSIDE", "1").strip() == "1"
-FB_CONF_BODY_MIN = float(os.getenv("FB_CONF_BODY_MIN", "0.25"))    # тело conf ≥ N×ATR
+FB_CONF_BODY_MIN = float(os.getenv("FB_CONF_BODY_MIN", "0.32"))    # тело conf ≥ N×ATR — сильнее подтверждение
 
 # Радар зон стопов (кластеры) — выключается LIQ_ENABLED=0
 LIQ_ENABLED = os.getenv("LIQ_ENABLED", "0").strip() == "1"
@@ -180,14 +181,14 @@ LEARN_SYMBOL_COOLDOWN_MULT = float(os.getenv("LEARN_SYMBOL_COOLDOWN_MULT", "2.5"
 
 # Режим качества (меньше сделок, выше уверенность)
 QUALITY_MODE = os.getenv("QUALITY_MODE", "0").strip() == "1"
-QUALITY_MIN_SCORE = float(os.getenv("QUALITY_MIN_SCORE", "2"))   # минимум баллов из 5
+QUALITY_MIN_SCORE = float(os.getenv("QUALITY_MIN_SCORE", "3"))   # минимум баллов из 5 — тщательнее
 QUALITY_REQUIRE_TAKER = os.getenv("QUALITY_REQUIRE_TAKER", "1").strip() == "1"
 QUALITY_REQUIRE_FUNDING = os.getenv("QUALITY_REQUIRE_FUNDING", "1").strip() == "1"
 QUALITY_REQUIRE_SMC = os.getenv("QUALITY_REQUIRE_SMC", "1").strip() == "1"
 
 # Полная автономия
 AUTO_MODE = os.getenv("AUTO_MODE", "1").strip() == "1"          # 1 = полностью автономно
-AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "4"))    # минимум качества для авто-входа
+AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "3.5"))    # чуть ниже порога, но фильтры монет жёстче
 AUTO_PAUSE_WINDOW = int(os.getenv("AUTO_PAUSE_WINDOW", "8"))    # смотреть последние N сделок
 AUTO_PAUSE_EXPECTANCY = float(os.getenv("AUTO_PAUSE_EXPECTANCY", "-0.10"))
 AUTO_RESUME_EXPECTANCY = float(os.getenv("AUTO_RESUME_EXPECTANCY", "0.0"))
@@ -383,12 +384,28 @@ def atr(df: pd.DataFrame, n: int = 14) -> pd.Series:
     return true_range(df).ewm(alpha=1 / n, adjust=False).mean()
 
 
+def adx(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    """Wilder ADX. Возвращает Series."""
+    high, low, close = df["high"], df["low"], df["close"]
+    up = high.diff()
+    down = -low.diff()
+    plus_dm = up.where((up > down) & (up > 0), 0.0)
+    minus_dm = down.where((down > up) & (down > 0), 0.0)
+    tr = true_range(df)
+    atr_ = tr.ewm(alpha=1/n, adjust=False).mean()
+    plus_di = 100 * plus_dm.ewm(alpha=1/n, adjust=False).mean() / atr_
+    minus_di = 100 * minus_dm.ewm(alpha=1/n, adjust=False).mean() / atr_
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, 1e-9)
+    return dx.ewm(alpha=1/n, adjust=False).mean()
+
+
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["ema20"] = ema(df["close"], 20)
     df["ema50"] = ema(df["close"], 50)
     df["ema200"] = ema(df["close"], 200)
     df["atr"] = atr(df, 14)
+    df["adx"] = adx(df, 14)
     df["vol_ma"] = df["volume"].rolling(20).mean()
     return df
 
@@ -630,7 +647,8 @@ def get_universe(
     """
     Активные USDT-перпетуалы:
       • quoteVolume >= min_volume
-      • |Δ24ч| >= min_change_pct  (монета в игре, не стоит)
+      • |Δ24ч| от min_change_pct до MAX_CHANGE_PCT (ходят, но не истощены)
+      • score = ликвидность + умеренная волатильность
     Заполняет DAY_CHANGE[symbol] = изменение за 24ч в %.
     """
     global DAY_CHANGE
@@ -646,15 +664,21 @@ def get_universe(
         if vol < min_volume:
             continue
         ch = _ticker_day_change(t)
-        if abs(ch) < min_change_pct:
-            continue
+        ach = abs(ch)
+        if ach < min_change_pct or ach > MAX_CHANGE_PCT:
+            continue  # слишком тихо или уже истощённый памп/дамп
         day_map[sym] = ch
-        rows.append((sym, vol, ch))
+        # score: ликвидность * умеренная волатильность (штраф за экстремум)
+        vol_score = min(vol / 1e7, 50.0)
+        vola_score = ach if ach <= 8 else 8 - (ach - 8) * 0.4
+        score = vol_score * 0.6 + vola_score * 0.4
+        rows.append((sym, vol, ch, score))
 
-    rows.sort(key=lambda x: x[1], reverse=True)
+    # Тщательный отбор: высокий score (ликвидность + контролируемая волатильность)
+    rows.sort(key=lambda x: x[3], reverse=True)
     selected = rows[:top_n]
-    DAY_CHANGE = {s: ch for s, _, ch in selected}
-    return [s for s, _, _ in selected]
+    DAY_CHANGE = {s: ch for s, _, ch, _ in selected}
+    return [s for s, _, _, _ in selected]
 
 
 # ----------------------------- BTC filter -----------------------------
@@ -743,9 +767,10 @@ def h1_trend(df_h1: pd.DataFrame) -> int:
     if len(df_h1) < 6:
         return 0
     ema50_prev = df_h1["ema50"].iloc[-6]
-    if close > ema200 and ema50 > ema50_prev:
+    # более чистый тренд: цена vs EMA200 + EMA50 растёт + EMA50 по правильную сторону от EMA200
+    if close > ema200 and ema50 > ema50_prev and ema50 >= ema200 * 0.995:
         return 1
-    if close < ema200 and ema50 < ema50_prev:
+    if close < ema200 and ema50 < ema50_prev and ema50 <= ema200 * 1.005:
         return -1
     return 0
 
@@ -1331,7 +1356,7 @@ def fmt_early_warning(symbol: str, early: dict, day_pct: float | None) -> str:
     emoji = "👀🟢" if side == "LONG" else "👀🔴"
     day_s = f"{day_pct:+.2f}%" if day_pct is not None else "н/д"
     return (
-        f"{emoji}  ВНИМАНИЕ · ЦЕНА ПОДХОДИТ\n"
+        f"{emoji}  ПРИГОТОВИТЬСЯ · ЦЕНА ПОДХОДИТ\n"
         f"{'━' * 28}\n"
         f"{base}USDT  ·  возможен {side}\n"
         f"День: {day_s}\n"
@@ -1342,9 +1367,10 @@ def fmt_early_warning(symbol: str, early: dict, day_pct: float | None) -> str:
         f"• До зоны: {early['dist_atr']:.2f} ATR\n"
         f"• Ориентир зоны: {_fmt_price(early['zone'])}\n"
         f"\n"
-        f"Это ещё НЕ вход. Ждите снятие ликвидности\n"
-        f"и основную карточку с кнопками Открыть/Пропустить.\n"
-        f"⚠️ Наблюдение, не сигнал."
+        f"⚠️ ПРИГОТОВИТЬСЯ\n"
+        f"Это ещё НЕ вход. Основная карточка не придёт.\n"
+        f"Когда цена достигнет зоны подтверждения — автовход со стопом и тейком.\n"
+        f"Наблюдение, готовься."
     )
 
 
@@ -3926,13 +3952,14 @@ def scanner_loop():
     send_telegram(
         f"✅ inflow_scanner_v4_full запущен\n"
         f"Скан: до {TOP_N} пар | объём ≥ {MIN_VOLUME/1e6:.0f}M\n"
-        f"В игре: |Δ24ч| ≥ {MIN_CHANGE_PCT}% | ATR ≥ {MIN_ATR_PCT}%\n"
+        f"В игре: |Δ24ч| {MIN_CHANGE_PCT}–{MAX_CHANGE_PCT}% | ATR ≥ {MIN_ATR_PCT}% | ADX≥{ADX_MIN}\n"
         f"День: лонг только если ≥ {LONG_MIN_DAY_PCT:+g}% | "
         f"шорт только если ≤ {SHORT_MAX_DAY_PCT:+g}%\n"
         f"Вход: H1 тренд → снятие стопов (sweep) → подтверждение M15\n"
+        f"Режим: только карточки «ПРИГОТОВИТЬСЯ» + автовход со SL/TP (основная карточка не приходит)\n"
         f"Риск {RISK_PCT}% | 2R | 1 сделка\n"
         f"\n"
-        f"Кнопки: Открыть / Пропустить / Закрыть\n"
+        f"Кнопки: Закрыть (после автовхода)\n"
         f"SMC: {'ВКЛ' if SMC_ENABLED else 'выкл'} (BOS/CHoCH/OB/FVG/OTE) | "
         f"OBI: {'ВКЛ' if OBI_ENABLED else 'выкл'}\n"
         f"Торговля: {'ВКЛ' if TRADE_ENABLED else 'выкл'} | "
@@ -4004,49 +4031,45 @@ def scanner_loop():
                     continue
                 seen_ts.add(key)
 
-                text = fmt_signal(s)
-                chart = s.get("chart_path")
                 base = s["symbol"].split("/")[0]
-                short_cap = (
-                    f"{'🟢' if s['side'] == 'LONG' else '🔴'} {base}USDT {s['side']}\n"
-                    f"Liquidity Sweep · вход {_fmt_price(s['entry'])}\n"
-                    f"Стоп {_fmt_price(s['stop'])} · TP {_fmt_price(s['tp'])}"
-                )
-                if chart and os.path.isfile(chart):
-                    send_telegram_photo(chart, short_cap)
+                # Основная карточка НЕ отправляется.
+                # Только автовход со стопом и тейком + короткое оповещение.
+                # Карточки «приготовиться» идут отдельно через early-алерты.
 
-                # --- автоторговля или ожидание кнопки ---
-                do_auto = (AUTO_TRADE or AUTO_MODE) and TRADE_ENABLED and not is_signal_active()
+                do_auto = (AUTO_TRADE or AUTO_MODE or True) and TRADE_ENABLED and not is_signal_active()
                 if do_auto:
-                    res = send_telegram(text)  # без pending-кнопок
                     STATE["signals_sent"] += 1
                     trade_info = open_exchange_trade(s)
                     if trade_info.get("ok"):
                         s["traded"] = True
                         s["trade_amount"] = trade_info.get("amount")
                         s["order_id"] = trade_info.get("order_id")
-                        trade_line = f"✅ Авто-вход: {trade_info.get('msg')}\nOrder: {trade_info.get('order_id')}"
+                        trade_line = f"✅ Автовход: {trade_info.get('msg')}\nOrder: {trade_info.get('order_id')}"
                     else:
                         s["traded"] = False
-                        trade_line = f"⚠️ Авто-вход не удался: {trade_info.get('msg')}\nСигнал в сопровождении без позиции на бирже."
+                        trade_line = f"⚠️ Автовход не удался: {trade_info.get('msg')}"
                     mark_signal_active(s)
                     mode = "DEMO" if BYBIT_DEMO else "LIVE"
                     send_telegram(
-                        f"🤖 АВТОСДЕЛКА [{mode}]\n"
+                        f"🤖 АВТОВХОД [{mode}] · цель достигнута\n"
                         f"{base}USDT {s['side']}\n"
                         f"Вход ≈ {_fmt_price(s['entry'])} | SL {_fmt_price(s['stop'])} | "
                         f"TP {_fmt_price(s['tp'])}\n"
                         f"{trade_line}\n"
+                        f"Основная карточка не отправлялась.\n"
                         f"Закрыть — кнопкой или /reset",
                         reply_markup=signal_keyboard("active"),
                     )
-                    log(f"AUTO: {s['symbol']} {s['side']} ok={trade_info.get('ok')} {trade_info.get('msg')}")
+                    log(f"AUTO-ENTRY (no main card): {s['symbol']} {s['side']} ok={trade_info.get('ok')} {trade_info.get('msg')}")
                 else:
-                    res = send_telegram(text, reply_markup=signal_keyboard("pending"))
-                    if res:
-                        STATE["signals_sent"] += 1
-                        mark_signal_pending(s)
-                        log(f"Сигнал отправлен (ждёт кнопку): {s['symbol']} {s['side']}")
+                    # Если торговля выключена — короткое оповещение без полной карточки
+                    send_telegram(
+                        f"🎯 Цель достигнута (карточка не отправляется)\n"
+                        f"{base}USDT {s['side']}\n"
+                        f"Вход ≈ {_fmt_price(s['entry'])} | SL {_fmt_price(s['stop'])} | TP {_fmt_price(s['tp'])}\n"
+                        f"Торговля выключена — автовход не выполнен."
+                    )
+                    log(f"Signal confirmed (no card, no trade): {s['symbol']} {s['side']}")
 
             # --- ранние алерты: цена подходит (с графиком) ---
             if EARLY_ENABLED and not is_signal_active():
@@ -4055,7 +4078,7 @@ def scanner_loop():
                         text = fmt_early_warning(sym, early, early.get("day_pct"))
                         chart = early.get("chart_path")
                         base = sym.split("/")[0]
-                        cap = f"👀 {base}USDT · цена подходит · {early['side']}"
+                        cap = f"👀 ПРИГОТОВИТЬСЯ · {base}USDT · {early['side']}"
                         if chart and os.path.isfile(chart):
                             send_telegram_photo(chart, cap)
                         if send_telegram(text):
