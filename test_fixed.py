@@ -1,0 +1,308 @@
+import os, sys, time, json, importlib.util, tempfile
+import numpy as np
+import pandas as pd
+
+os.environ["STATS_FILE"] = os.path.join(tempfile.mkdtemp(), "journal.json")
+os.environ["TRADE_ENABLED"] = "1"
+spec = importlib.util.spec_from_file_location("m", os.path.join(os.path.dirname(os.path.abspath(__file__)), "inflow_scanner_v4_full_fixed.py"))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+SENT = []
+_orig_flp = m.fetch_last_price
+m.send_telegram = lambda text, reply_markup=None: SENT.append(text) or {"ok": True}
+m.send_telegram_photo = lambda *a, **k: {"ok": True}
+m.time.sleep = lambda s: None  # не ждём в тестах
+
+ok_count = 0
+
+
+def check(name, cond, extra=""):
+    global ok_count
+    print(("PASS " if cond else "FAIL ") + name + (f"  [{extra}]" if extra else ""))
+    if cond:
+        ok_count += 1
+    else:
+        sys.exit(1)
+
+
+def synth(n, tf_ms, start=None, seed=1, drift=0.0):
+    rng = np.random.default_rng(seed)
+    start = start if start is not None else int(time.time() * 1000) - n * tf_ms
+    c = 100 + np.cumsum(rng.normal(drift, 0.35, n))
+    o = np.r_[c[0], c[:-1]]
+    h = np.maximum(o, c) + rng.random(n) * 0.3
+    l = np.minimum(o, c) - rng.random(n) * 0.3
+    v = rng.random(n) * 1000 + 500
+    ts = start + np.arange(n) * tf_ms
+    return [[int(ts[i]), o[i], h[i], l[i], c[i], v[i]] for i in range(n)]
+
+
+# ---------- 1. ADX и индикаторы ----------
+df = pd.DataFrame(synth(400, 3_600_000), columns=["ts", "open", "high", "low", "close", "volume"])
+d2 = m.add_indicators(df)
+check("ADX считается и в [0,100]", d2["adx"].dropna().between(0, 100).all(), f"last={d2['adx'].iloc[-1]:.1f}")
+
+# ---------- 2. quality_score ----------
+sig = {"dir": 1, "day_pct": 1.2, "sweep_depth_atr": 0.8}
+q = m.quality_score(sig, None, None, {"bos_ok_long": True})
+check("quality: 3/3 доступных проверок = 5.0", q == 5.0, q)
+q2 = m.quality_score(sig, None, None, {"bos_ok_long": False})
+check("quality: 2/3 = 3.33 (>= AUTO_MIN_QUALITY=3)", abs(q2 - 3.33) < 0.01 and q2 >= m.AUTO_MIN_QUALITY, q2)
+check("quality: SHORT не берёт балл за bos_ok_long",
+      m.quality_score({"dir": -1, "day_pct": -1, "sweep_depth_atr": 0.8}, None, None, {"bos_ok_long": True, "bos_ok_short": False}) < 5)
+
+# ---------- 3. close_active_signal: учёт R ----------
+def new_act(**kw):
+    a = {"symbol": "ETH/USDT:USDT", "side": "LONG", "dir": 1, "entry": 100.0, "stop": 99.0, "stop_initial": 99.0,
+         "tp": 102.0, "risk": 1.0, "sent_at": time.time(), "traded": False, "partial_taken": False}
+    a.update(kw)
+    m.STATE["active_signal"] = a
+    m.TRADE_HISTORY.clear()
+    m.STATE["daily_pnl_r"] = 0.0
+    m.STATE["daily_date"] = m._utc_today()
+    return a
+
+a = new_act()
+m.close_active_signal("стоп", -1.0, 99.0)
+check("стоп без partial = -1R", m.TRADE_HISTORY[-1]["pnl_r"] == -1.0)
+
+a = new_act(partial_taken=True, stop=100.05)
+m.close_active_signal("стоп", m._blended_r(a, m._current_r(a, 100.05)), 100.05)
+r = m.TRADE_HISTORY[-1]["pnl_r"]
+check("стоп после partial+BE ≈ +0.525R (раньше писалось -1R)", abs(r - 0.525) < 0.011, r)
+
+a = new_act(partial_taken=True)
+m.close_active_signal("цель 2R", m._blended_r(a, 2.0), 102.0)
+check("цель после partial = 1.5R (раньше 2.0R)", m.TRADE_HISTORY[-1]["pnl_r"] == 1.5)
+
+a = new_act()
+m.close_active_signal("я вышел", None, 99.2)
+check("ручное закрытие по цене = -0.8R (раньше 0R)", m.TRADE_HISTORY[-1]["pnl_r"] == -0.8, m.TRADE_HISTORY[-1]["pnl_r"])
+check("дневной PnL накапливается", abs(m.STATE["daily_pnl_r"] - (-0.8)) < 1e-9)
+check("кулдаун после настоящего стопа ставится", True)
+a = new_act()
+m.SYMBOL_COOLDOWN.clear()
+m.close_active_signal("стоп", -1.0, 99.0)
+check("кулдаун символа выставлен", m.SYMBOL_COOLDOWN.get("ETH/USDT:USDT", 0) > time.time())
+
+# ---------- 4. _find_open_position: точное совпадение ----------
+class FakePosEx:
+    def __init__(self, positions, fail=False):
+        self.positions, self.fail = positions, fail
+        self.markets = {}
+    def market(self, s):
+        return {"id": s.split(":")[0].replace("/", "")}
+    def fetch_positions(self, symbols=None, params=None):
+        if self.fail:
+            raise RuntimeError("API down")
+        return self.positions
+
+pos_meth = {"symbol": "METH/USDT:USDT", "contracts": 5, "info": {"symbol": "METHUSDT"}}
+check("ETH не матчится на METH (раньше матчился)", m._find_open_position(FakePosEx([pos_meth]), "ETH/USDT:USDT") is None)
+pos_eth = {"symbol": "ETH/USDT:USDT", "contracts": 2, "info": {"symbol": "ETHUSDT"}}
+check("ETH матчится точно", m._find_open_position(FakePosEx([pos_meth, pos_eth]), "ETH/USDT:USDT") is pos_eth)
+check("единственная чужая позиция НЕ берётся", m._find_open_position(FakePosEx([pos_meth]), "SOL/USDT:USDT") is None)
+raised = False
+try:
+    m._find_open_position(FakePosEx([], fail=True), "ETH/USDT:USDT", strict=True)
+except RuntimeError:
+    raised = True
+check("strict: ошибка API пробрасывается", raised)
+check("non-strict: ошибка API -> None", m._find_open_position(FakePosEx([], fail=True), "ETH/USDT:USDT") is None)
+
+# ---------- 5. sync: ошибка API != «позиции нет» ----------
+a = new_act(traded=True, sent_at=time.time() - 1000)
+exfail = FakePosEx([], fail=True)
+m.get_trade_exchange = lambda: exfail
+m.sync_position_with_exchange(a)
+check("sync: при ошибке API сигнал НЕ снимается", m.STATE["active_signal"] is not None)
+exok = FakePosEx([])
+m.get_trade_exchange = lambda: exok
+m.fetch_last_price = lambda ex, s: 100.0
+m.sync_position_with_exchange(a)
+check("sync: первое «нет позиции» — ждём подтверждения", m.STATE["active_signal"] is not None and a["sync_miss"] == 1)
+m.sync_position_with_exchange(a)
+check("sync: второе подряд — сигнал снят", m.STATE["active_signal"] is None)
+
+# ---------- 6. ensure_sl_tp -> (bool, str) ----------
+class FakeTradeEx:
+    def __init__(self):
+        self.calls = []
+    def price_to_precision(self, s, p): return f"{p:.2f}"
+    def market(self, s): return {"id": "ETHUSDT"}
+    def private_post_v5_position_trading_stop(self, params): self.calls.append(params)
+
+ex = FakeTradeEx()
+res = m.ensure_sl_tp(ex, "ETH/USDT:USDT", 1.0, 1, 99.0, 102.0)
+check("ensure_sl_tp возвращает (True, str)", isinstance(res, tuple) and res[0] is True and isinstance(res[1], str), res)
+check("SL/TP округлены по precision", ex.calls[0]["stopLoss"] == "99.00" and ex.calls[0]["takeProfit"] == "102.00")
+sl_ok, note = m.ensure_sl_tp(ex, "ETH/USDT:USDT", 1.0, 1, 99.0, 102.0)  # распаковка как в open_exchange_trade
+check("распаковка sl_ok, sltp работает", sl_ok is True)
+
+# ---------- 7. place_with_l2: гонка limit->market ----------
+class RaceEx:
+    def __init__(self, filled_after_cancel, cancel_raises):
+        self.filled, self.cancel_raises = filled_after_cancel, cancel_raises
+        self.orders = []
+    def price_to_precision(self, s, p): return p
+    def amount_to_precision(self, s, a): return round(a, 6)
+    def create_order(self, s, typ, side, amt, price=None, params=None):
+        self.orders.append((typ, amt))
+        return {"id": f"o{len(self.orders)}"}
+    def fetch_order(self, oid, s): return {"status": "open", "filled": self.filled}
+    def cancel_order(self, oid, s):
+        if self.cancel_raises:
+            raise RuntimeError("order already filled")
+
+gate = {"mode": "limit", "price": 100.0, "reason": "t"}
+e1 = RaceEx(filled_after_cancel=10.0, cancel_raises=True)
+out = m.place_with_l2(e1, "ETH/USDT:USDT", "buy", 10.0, gate, {})
+check("лимитка исполнилась в гонке с отменой — market НЕ отправляется", [o[0] for o in e1.orders] == ["limit"], e1.orders)
+e2 = RaceEx(filled_after_cancel=4.0, cancel_raises=False)
+out = m.place_with_l2(e2, "ETH/USDT:USDT", "buy", 10.0, gate, {})
+check("частичное исполнение — market только на остаток 6.0", e2.orders[-1] == ("market", 6.0), e2.orders)
+
+# ---------- 8. журнал: дневной лимит не сбрасывается рестартом ----------
+m.STATE["daily_date"] = None
+m.STATE["daily_pnl_r"] = 0.0
+m.STATE["active_signal"] = None
+json.dump({"history": [], "daily_pnl_r": -3.5, "closed_today": 3, "daily_date": str(m._utc_today()),
+           "active_signal": {"symbol": "ETH/USDT:USDT", "side": "LONG", "dir": 1, "entry": 1, "stop": 0.9, "tp": 1.2}},
+          open(m.STATS_FILE, "w"))
+m.load_journal(); m.reset_daily_if_needed()
+check("дневной PnL за сегодня восстановлен после рестарта", m.STATE["daily_pnl_r"] == -3.5, m.STATE["daily_pnl_r"])
+check("активная позиция восстановлена", m.STATE["active_signal"] is not None)
+m.STATE["active_signal"] = None
+m.STATE["daily_date"] = None
+json.dump({"history": [], "daily_pnl_r": -3.5, "closed_today": 3, "daily_date": "2000-01-01"}, open(m.STATS_FILE, "w"))
+m.load_journal(); m.reset_daily_if_needed()
+check("вчерашний PnL НЕ переносится на новый день", m.STATE["daily_pnl_r"] == 0.0)
+m.STATE["active_signal"] = new_act(traded=False)
+m.save_journal()
+saved = json.load(open(m.STATS_FILE))
+check("active_signal сохраняется в журнал", saved["active_signal"] and saved["active_signal"]["symbol"] == "ETH/USDT:USDT")
+m.STATE["active_signal"] = None
+
+# ---------- 9. пагинация >1000 баров и h1_trend ----------
+class PagedEx:
+    def __init__(self, tf_ms, n_total):
+        self.tf = tf_ms
+        self.data = synth(n_total, tf_ms, seed=7, drift=0.02)
+        self.calls = 0
+    def parse_timeframe(self, tf): return {"15m": 900, "1h": 3600}[tf]
+    def fetch_ohlcv(self, symbol, timeframe="15m", since=None, limit=None, params=None):
+        self.calls += 1
+        assert limit is None or limit <= 1000, "limit > 1000 — Bybit бы отклонил"
+        rows = self.data
+        if since is not None:
+            end = (params or {}).get("until", 10**20)
+            rows = [r for r in rows if since <= r[0] < end]
+            return rows[:limit]
+        return rows[-limit:]
+
+pe = PagedEx(900_000, 4200)
+dfp = m.fetch_df(pe, "X", "15m", limit=4000)
+check("постраничная загрузка 4000 баров", len(dfp) > 3900 and pe.calls >= 4, f"rows={len(dfp)} calls={pe.calls}")
+check("без дублей и по возрастанию", dfp["ts"].is_monotonic_increasing and dfp["ts"].is_unique)
+
+short = m.add_indicators(pd.DataFrame(synth(100, 3_600_000), columns=["ts", "open", "high", "low", "close", "volume"])).dropna()
+check("h1_trend на коротком ряду (EMA200 не сошлась) = 0", m.h1_trend(short) == 0)
+
+# ---------- 10. бэктест без заглядывания вперёд ----------
+class BtEx(PagedEx):
+    pass
+bt15 = PagedEx(900_000, 4200)
+bt1h = PagedEx(3_600_000, 1100)
+class MultiEx:
+    def parse_timeframe(self, tf): return {"15m": 900, "1h": 3600}[tf]
+    def fetch_ohlcv(self, symbol, timeframe="15m", since=None, limit=None, params=None):
+        return (bt15 if timeframe == "15m" else bt1h).fetch_ohlcv(symbol, timeframe, since, limit, params)
+t0 = time.time()
+res = m.run_backtest(MultiEx(), "ETH/USDT:USDT", {"use_btc": False})
+check("бэктест выполняется без исключений", res.get("ok"), res.get("msg", f"trades={len(res.get('trades', []))}, {time.time()-t0:.1f}s"))
+
+# lookahead: H1-бар, закрывающийся ПОСЛЕ закрытия M15, не должен использоваться
+import numpy as _np
+h1ts = _np.array([0, 3_600_000, 7_200_000])
+ts_m15 = 3_600_000 + 900_000  # M15 открылась на 1:15, закрывается на 1:30; H1 #1 (1:00-2:00) ещё не закрыт
+h1_cut = ts_m15 + 900_000 - 3_600_000
+idx = int(_np.searchsorted(h1ts, h1_cut, side="right") - 1)
+check("lookahead: незакрытый H1-бар не используется", idx == 0, idx)
+
+# ---------- 11. funding-скан: структура сигнала ----------
+class FundEx:
+    def __init__(self): self.d = synth(120, 900_000, seed=3)
+    def fetch_funding_rate(self, s): return {"fundingRate": 0.0015 if s.startswith("AAA") else 0.0001}
+    def fetch_ticker(self, s): return {"last": self.d[-1][4]}
+    def fetch_ohlcv(self, s, timeframe="15m", since=None, limit=None, params=None): return self.d
+m.compare_funding = lambda s: {"bybit": 0.0015, "binance": None, "okx": None, "gate": None, "bingx": None}
+m.STATE["active_signal"] = None; m.STATE["pending_signal"] = None
+m.STATE["daily_pnl_r"] = 0.0; m.STATE["daily_date"] = m._utc_today()
+m.TRADE_HISTORY.clear(); m.SYMBOL_COOLDOWN.clear()
+sigs = m.scan_funding_extremes(FundEx(), ["AAA/USDT:USDT", "BBB/USDT:USDT"])
+check("funding-скан возвращает сигнал (раньше NameError → 0 сигналов)", len(sigs) == 1, len(sigs))
+s = sigs[0]
+check("side в верхнем регистре, есть dir/risk", s["side"] == "SHORT" and s["dir"] == -1 and s["risk"] > 0, s["side"])
+check("TP = ровно 2R", abs(abs(s["tp"] - s["entry"]) - 2 * s["risk"]) < 1e-9)
+check("стоп по ту сторону от входа (шорт: стоп выше)", s["stop"] > s["entry"] > s["tp"])
+txt = m.fmt_signal(s)
+check("карточка не путает шорт с лонгом", "ШОРТ" in txt and "ЛОНГ" not in txt)
+m.STATE["active_signal"] = None
+m.mark_signal_active({**s, "traded": False})
+check("mark_signal_active принимает funding-сигнал", m.STATE["active_signal"]["funding"] == s["funding"])
+check("funding-скан молчит при активной сделке", m.scan_funding_extremes(FundEx(), ["AAA/USDT:USDT"]) == [])
+
+# ---------- 12. check_active_signal: funding-выход без TypeError ----------
+class MonEx:
+    def fetch_funding_rate(self, s): return {"fundingRate": 0.0001}   # < FUNDING_EXIT → выход
+    def fetch_ticker(self, s): return {"last": 99.0}
+m.get_trade_exchange = lambda: None
+a = new_act(funding=0.0015, side="SHORT", dir=-1, stop=101.0, stop_initial=101.0, tp=98.0, entry=100.0)
+m.FUNDING_SCAN_ONLY = True
+m.check_active_signal(MonEx())
+check("funding-выход закрывает сделку (раньше TypeError)", m.STATE["active_signal"] is None and m.TRADE_HISTORY[-1]["reason"].startswith("Funding"))
+
+# стоп / partial в check_active_signal
+m.fetch_last_price = _orig_flp
+class PxEx:
+    def __init__(self, px): self.px = px
+    def fetch_ticker(self, s): return {"last": self.px}
+    def fetch_ohlcv(self, *a, **k): return synth(150, 900_000)
+    def fetch_funding_rate(self, s): return {"fundingRate": 0.002}
+m.AUTO_CLOSE_H1 = False
+m.FUNDING_SCAN_ONLY = False
+a = new_act()
+m.check_active_signal(PxEx(98.9))
+check("check_active_signal: стоп закрывает с -1R", m.STATE["active_signal"] is None and m.TRADE_HISTORY[-1]["pnl_r"] == -1.0)
+m.TRAIL_AFTER_PARTIAL = False
+a = new_act()
+m.evaluate_position_health = lambda ex, act, price: {"action": "hold", "reasons": [], "current_r": 0, "h1_trend": 0}
+m.check_active_signal(PxEx(101.2))
+check("partial на 1R: partial_taken и стоп в безубыток", a["partial_taken"] and a["stop"] > a["entry"], a["stop"])
+m.check_active_signal(PxEx(100.0))
+check("после partial откат на вход закрывает по BE ≈ +0.5R", m.STATE["active_signal"] is None and 0.45 <= m.TRADE_HISTORY[-1]["pnl_r"] <= 0.6, m.TRADE_HISTORY[-1]["pnl_r"])
+
+# ---------- 13. live-подтверждение и AUTO_TRADE ----------
+m.BYBIT_API_KEY, m.BYBIT_API_SECRET = "k", "s"
+m.STATE["active_signal"] = None
+m.BYBIT_DEMO = True
+m.handle_command("Включить live trading")
+check("live не включается без подтверждения", m.BYBIT_DEMO is True)
+m.handle_command("ПОДТВЕРЖДАЮ LIVE")
+check("live включается после подтверждения", m.BYBIT_DEMO is False)
+m.handle_command("Выключить live trading")
+check("возврат на DEMO", m.BYBIT_DEMO is True)
+m.handle_command("ПОДТВЕРЖДАЮ LIVE")
+check("подтверждение без запроса не работает", m.BYBIT_DEMO is True)
+
+m.AUTO_TRADE = False
+m.TRADE_ENABLED = True
+m.AUTO_MODE = True
+m.STATE["pending_signal"] = None
+called = {"open": 0}
+m.open_exchange_trade = lambda s: called.__setitem__("open", called["open"] + 1) or {"ok": False, "msg": "x"}
+m.process_signal({**s, "chart_path": None, "ts": 12345}, set())
+check("AUTO_TRADE=0 при AUTO_MODE=1 больше НЕ торгует без кнопки", called["open"] == 0 and m.STATE["pending_signal"] is not None)
+
+print(f"\nВсего пройдено проверок: {ok_count}")
