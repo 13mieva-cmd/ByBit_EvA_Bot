@@ -1,5 +1,5 @@
 """
-inflow_scanner_v4_full.py
+inflow_scanner_v2_render.py
 Telegram-сканер сигналов по правилам:
   Тренд H1 → Откат к EMA20 на M15 → Подтверждение → Вход.
 
@@ -150,6 +150,15 @@ SMC_OTE_HI = float(os.getenv("SMC_OTE_HI", "0.79"))
 
 # BTC-фильтр
 BTC_FILTER = os.getenv("BTC_FILTER", "1").strip() == "1"
+# --- фильтр ложных сигналов (общий для funding и пулбэка) ---
+FALSE_FILTER = os.getenv("FALSE_FILTER", "1").strip() == "1"
+SPIKE_ATR_MULT = float(os.getenv("SPIKE_ATR_MULT", "2.5"))      # свеча шире N ATR = новостной спайк
+ROOM_MIN_R = float(os.getenv("ROOM_MIN_R", "1.0"))              # минимум R до ближайшего пивота против сделки
+ROOM_LOOKBACK_BARS = int(os.getenv("ROOM_LOOKBACK_BARS", "96")) # окно поиска уровней (M15)
+CONFIRM_MIN_BODY = float(os.getenv("CONFIRM_MIN_BODY", "0.3"))  # тело подтверждающей свечи ≥ доли диапазона
+CONFIRM_VOL_MULT = float(os.getenv("CONFIRM_VOL_MULT", "0.8"))  # объём подтверждения ≥ доли средней
+TREND_ADX_BLOCK = float(os.getenv("TREND_ADX_BLOCK", "28"))     # funding-контртренд блокируем при ADX H1 ≥
+FALSE_FILTER_STATS: dict[str, int] = {}
 BTC_STORM_PCT = float(os.getenv("BTC_STORM_PCT", "1.2"))
 BTC_STORM_BARS = int(os.getenv("BTC_STORM_BARS", "3"))
 BTC_BLOCK_LONG_ON_DUMP = os.getenv("BTC_BLOCK_LONG_ON_DUMP", "1").strip() == "1"
@@ -3318,6 +3327,7 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
         "fee_bps": BT_FEE_BPS,
         "slip_bps": BT_SLIP_BPS,
         "use_smc": BT_USE_SMC and SMC_ENABLED,
+        "use_ff": FALSE_FILTER,
         "use_btc": BT_USE_BTC and BTC_FILTER,
         "use_day": BT_USE_DAY,
         "one_pos": BT_ONE_POSITION,
@@ -3397,6 +3407,11 @@ def run_backtest(ex, symbol: str, params: dict | None = None) -> dict:
         if not sig:
             i += 1
             continue
+        if p.get("use_ff"):
+            ok_f, _why = false_signal_check({**sig, "symbol": symbol}, m15, df_h1=h1, funding=False, enabled=True)
+            if not ok_f:
+                i += 1
+                continue
 
         # Вход на открытии следующей свечи (как в правилах)
         if i + 1 >= len(df_m15):
@@ -3489,6 +3504,7 @@ def fmt_backtest(res: dict) -> str:
     flags.append("day" if p.get("use_day") else "no-day")
     flags.append("BTC" if p.get("use_btc") else "no-BTC")
     flags.append("SMC" if p.get("use_smc") else "no-SMC")
+    flags.append("FF" if p.get("use_ff") else "no-FF")
     flags.append(f"RR={p.get('rr', BT_RR):g}")
     flags.append(f"hold≤{p.get('max_hold', BT_MAX_HOLD_BARS)}")
     lines = [
@@ -3904,6 +3920,98 @@ def best_funding_spreads(symbols: list[str], top: int = 5) -> list[dict]:
     rows.sort(key=lambda x: x["spread"], reverse=True)
     return rows[:top]
 
+def _pivot_levels(df: pd.DataFrame, kind: str, left: int = 2, right: int = 2) -> list[float]:
+    """Локальные экстремумы (пивоты) high/low за окно."""
+    col = df["high"].values if kind == "high" else df["low"].values
+    out = []
+    for i in range(left, len(col) - right):
+        win = col[i - left:i + right + 1]
+        if (kind == "high" and col[i] == win.max()) or (kind == "low" and col[i] == win.min()):
+            out.append(float(col[i]))
+    return out
+
+
+def false_signal_check(sig: dict, df_m15: pd.DataFrame, ex=None, df_h1: pd.DataFrame | None = None,
+                       funding: bool = False, enabled: bool | None = None) -> tuple[bool, str]:
+    """
+    Отсев ложных входов. Возвращает (ok, причина отказа).
+      1) спайк: последняя свеча шире SPIKE_ATR_MULT·ATR — вход в хвост новости;
+      2) запас хода: до ближайшего пивота против сделки меньше ROOM_MIN_R — цель упирается в стену;
+      funding-сигналы (контртренд без структуры) дополнительно:
+      3) подтверждающая свеча: закрылась по направлению сделки, с нормальным телом;
+      4) объём подтверждения не ниже CONFIRM_VOL_MULT от средней;
+      5) нет сильного тренда H1 против сделки (ADX H1 ≥ TREND_ADX_BLOCK) — «сквиз» продолжается.
+    Если данных недостаточно, сигнал не режем.
+    """
+    if not (FALSE_FILTER if enabled is None else enabled):
+        return True, ""
+
+    def rej(tag: str, why: str) -> tuple[bool, str]:
+        FALSE_FILTER_STATS[tag] = FALSE_FILTER_STATS.get(tag, 0) + 1
+        return False, why
+
+    if df_m15 is None or len(df_m15) < 20:
+        return True, ""
+    d = int(sig["dir"])
+    entry = float(sig["entry"])
+    risk = float(sig.get("risk") or abs(entry - float(sig["stop"])))
+    if risk <= 0:
+        return True, ""
+    last = df_m15.iloc[-1]
+    atr_v = float(last["atr"]) if pd.notna(last["atr"]) else 0.0
+    o, c = float(last["open"]), float(last["close"])
+    h, l = float(last["high"]), float(last["low"])
+    rng = h - l
+
+    # 1) спайк
+    if atr_v > 0 and rng > SPIKE_ATR_MULT * atr_v:
+        return rej("spike", f"свеча-спайк {rng / atr_v:.1f} ATR (порог {SPIKE_ATR_MULT:g})")
+
+    # 2) запас хода до ближайшего пивота против сделки
+    look = df_m15.tail(ROOM_LOOKBACK_BARS)
+    if d == 1:
+        levels = [x for x in _pivot_levels(look, "high") if x > entry]
+        room = (min(levels) - entry) / risk if levels else None
+    else:
+        levels = [x for x in _pivot_levels(look, "low") if x < entry]
+        room = (entry - max(levels)) / risk if levels else None
+    if room is not None and room < ROOM_MIN_R:
+        return rej("room", f"до ближайшего уровня {room:.2f}R (нужно ≥ {ROOM_MIN_R:g}R)")
+
+    if funding:
+        # 3) подтверждающая свеча
+        if (d == 1 and c <= o) or (d == -1 and c >= o):
+            return rej("candle", "последняя свеча идёт против входа — разворот не подтверждён")
+        if rng > 0 and abs(c - o) / rng < CONFIRM_MIN_BODY:
+            return rej("candle", "свеча-доджи: нет импульса подтверждения")
+        # 4) объём
+        vol_ma = float(last["vol_ma"]) if pd.notna(last.get("vol_ma")) else 0.0
+        if vol_ma > 0 and float(last["volume"]) < CONFIRM_VOL_MULT * vol_ma:
+            return rej("volume", f"слабый объём подтверждения ({float(last['volume']) / vol_ma:.2f}× средней)")
+        # 5) сильный тренд H1 против сделки
+        if df_h1 is None and ex is not None:
+            try:
+                df_h1 = fetch_df(ex, sig["symbol"], "1h", limit=H1_LIMIT)
+            except Exception:
+                df_h1 = None
+        if df_h1 is not None and len(df_h1) >= H1_MIN_BARS:
+            adx_h1 = float(df_h1["adx"].iloc[-1]) if pd.notna(df_h1["adx"].iloc[-1]) else 0.0
+            if h1_trend(df_h1) == -d and adx_h1 >= TREND_ADX_BLOCK:
+                return rej("trend", f"сильный тренд H1 против сделки (ADX {adx_h1:.0f})")
+    return True, ""
+
+
+def _ff_line() -> str:
+    if not FALSE_FILTER:
+        return "Фильтр ложных: ВЫКЛ\n"
+    names = {"spike": "спайк", "room": "нет запаса", "candle": "свеча", "volume": "объём",
+             "trend": "контртренд", "btc": "BTC"}
+    if not FALSE_FILTER_STATS:
+        return "Фильтр ложных: ВКЛ (отсеяно 0)\n"
+    parts = ", ".join(f"{names.get(k, k)} {v}" for k, v in sorted(FALSE_FILTER_STATS.items()))
+    return f"Фильтр ложных: ВКЛ (отсеяно: {parts})\n"
+
+
 def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
     """
     Скан экстремального funding: толпа в лонгах → шорт, толпа в шортах → лонг.
@@ -3922,6 +4030,7 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
 
     out = []
     interval_id = int(time.time() // (8 * 3600))  # один сигнал на символ за funding-интервал (дедуп)
+    btc_ctx = fetch_btc_context(ex) if (FALSE_FILTER and BTC_FILTER) else {"ok": False}
     for symbol in symbols[:80]:
         if time.time() < SYMBOL_COOLDOWN.get(symbol, 0) or is_symbol_blocked(symbol):
             continue
@@ -3932,6 +4041,10 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
                 continue
             side = "SHORT" if rate > 0 else "LONG"   # толпа в лонгах (rate>0) → шорт
             dir_ = 1 if side == "LONG" else -1
+            if FALSE_FILTER and not btc_filter_allows(dir_, symbol, btc_ctx):
+                FALSE_FILTER_STATS["btc"] = FALSE_FILTER_STATS.get("btc", 0) + 1
+                log(f"Фильтр ложных: {symbol} {side} — BTC против")
+                continue
             ticker = ex.fetch_ticker(symbol)
             price = float(ticker.get("last") or ticker.get("close") or 0)
             if price <= 0:
@@ -3974,6 +4087,10 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
                 "swing_low": swing_low,
                 "atr": atr_v,
             }
+            ok_f, why = false_signal_check(sig, df, ex=ex, funding=True)
+            if not ok_f:
+                log(f"Фильтр ложных: {symbol} {side} — {why}")
+                continue
             try:
                 sig["chart_path"] = render_signal_chart(df, sig)
             except Exception:
@@ -4146,6 +4263,11 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
         sig["funding"] = foi["funding"] if foi else None
         sig["oi_delta"] = foi["oi_delta_pct"] if foi else None
         sig["taker_ratio"] = taker_r
+        ok_f, why = false_signal_check(sig, df_m15, ex=ex, df_h1=df_h1, funding=False)
+        if not ok_f:
+            log(f"Фильтр ложных: {symbol} {sig['side']} — {why}")
+            skipped_obi += 1
+            continue
         # график с уровнями для карточки
         try:
             sig["chart_path"] = render_signal_chart(df_m15, sig)
@@ -4305,7 +4427,7 @@ def scanner_loop():
     load_journal()
 
     send_telegram(
-        f"✅ inflow_scanner_v4_full запущен\n"
+        f"✅ inflow_scanner_v2_render запущен\n"
         f"Скан: до {TOP_N} пар | объём ≥ {MIN_VOLUME/1e6:.0f}M\n"
         f"В игре: |Δ24ч| ≥ {MIN_CHANGE_PCT}% | ATR ≥ {MIN_ATR_PCT}%\n"
         f"День: лонг только если ≥ {LONG_MIN_DAY_PCT:+g}% | "
@@ -4631,11 +4753,12 @@ def _status_text() -> str:
         act_txt = "нет"
     max_loss_r = DAILY_LOSS_LIMIT_PCT / RISK_PCT
     return (
-        f"Статус inflow_scanner_v4_full\n"
+        f"Статус inflow_scanner_v2_render\n"
         f"{'━' * 28}\n"
         f"Аптайм: {up} мин\n"
         f"Пар: {STATE['pairs']} / {TOP_N}\n"
         f"Сканов: {STATE['scans']} | Сигналов: {STATE['signals_sent']}\n"
+        f"{_ff_line()}"
         f"\n"
         f"Торговля: {'ВКЛ' if TRADE_ENABLED else 'ВЫКЛ'}\n"
         f"Авто-торговля: {'ВКЛ' if AUTO_TRADE else 'ВЫКЛ'}\n"
@@ -4781,6 +4904,8 @@ def handle_command(text: str):
                         override["use_smc"] = v in ("1", "true", "yes", "on")
                     elif k in ("btc", "use_btc"):
                         override["use_btc"] = v in ("1", "true", "yes", "on")
+                    elif k in ("ff", "use_ff"):
+                        override["use_ff"] = v in ("1", "true", "yes", "on")
                     elif k in ("day", "use_day"):
                         override["use_day"] = v in ("1", "true", "yes", "on")
                     elif k in ("fee", "fee_bps"):
@@ -5006,7 +5131,7 @@ class Health(BaseHTTPRequestHandler):
         act = STATE["active_signal"]
         act_str = f"{act['symbol']} {act['side']}" if act else "none"
         body = (
-            f"inflow_scanner_v4_full OK\n"
+            f"inflow_scanner_v2_render OK\n"
             f"uptime_min={up}\n"
             f"pairs={STATE['pairs']}\n"
             f"scans={STATE['scans']}\n"

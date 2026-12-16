@@ -4,12 +4,13 @@ import pandas as pd
 
 os.environ["STATS_FILE"] = os.path.join(tempfile.mkdtemp(), "journal.json")
 os.environ["TRADE_ENABLED"] = "1"
-spec = importlib.util.spec_from_file_location("m", os.path.join(os.path.dirname(os.path.abspath(__file__)), "inflow_scanner_v4_full_fixed.py"))
+spec = importlib.util.spec_from_file_location("m", os.path.join(os.path.dirname(os.path.abspath(__file__)), "inflow_scanner_v2_render.py"))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 SENT = []
 _orig_flp = m.fetch_last_price
+m.FALSE_FILTER = False  # старые тесты проверяют другое; фильтр включается в разделе 16
 m.send_telegram = lambda text, reply_markup=None: SENT.append(text) or {"ok": True}
 m.send_telegram_photo = lambda *a, **k: {"ok": True}
 m.time.sleep = lambda s: None  # не ждём в тестах
@@ -466,5 +467,107 @@ m.process_signal({**base_sig, "symbol": "DOGE/USDT:USDT", "ts": 3002}, set())
 m.handle_callback(cb("trade_open"))
 check("старая кнопка trade_open по-прежнему работает", m.STATE["active_signal"] is not None)
 m.handle_callback(cb("tc:DOGE"))
+
+
+# ---------- 16. фильтр ложных сигналов ----------
+m.FALSE_FILTER = True
+m.FALSE_FILTER_STATS.clear()
+
+def flat_df(n=140, vol=1000.0):
+    rows = []
+    t0 = int(time.time() * 1000) - n * 900_000
+    for i in range(n):
+        rows.append([t0 + i * 900_000, 100.0, 100.2, 99.8, 100.0, vol])
+    d = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    d = m.add_indicators(d)
+    d["adx"] = d["adx"].fillna(0.0)  # на плоском ряду ADX не определён
+    return d.dropna().reset_index(drop=True)
+
+def with_last(d, o, h, l, c, v):
+    d = d.copy()
+    i = d.index[-1]
+    d.loc[i, ["open", "high", "low", "close", "volume"]] = [o, h, l, c, v]
+    return d
+
+short_sig = {"symbol": "SOL/USDT:USDT", "dir": -1, "entry": 99.0, "stop": 100.0, "risk": 1.0}
+long_sig = {"symbol": "SOL/USDT:USDT", "dir": 1, "entry": 101.0, "stop": 100.0, "risk": 1.0}
+good_short = with_last(flat_df(), 100.0, 100.05, 99.35, 99.4, 1000.0)
+
+ok, why = m.false_signal_check(short_sig, good_short, funding=True)
+check("чистый funding-шорт с подтверждающей свечой проходит", ok, why)
+
+ok, why = m.false_signal_check(short_sig, with_last(flat_df(), 100.0, 102.0, 98.0, 99.0, 1000.0), funding=True)
+check("свеча-спайк отсекается", not ok and "спайк" in why, why)
+
+ok, why = m.false_signal_check(short_sig, with_last(flat_df(), 99.4, 100.05, 99.35, 100.0, 1000.0), funding=True)
+check("шорт при бычьей свече отсекается (разворот не подтверждён)", not ok and "против входа" in why, why)
+
+ok, why = m.false_signal_check(short_sig, with_last(flat_df(), 100.0, 100.3, 99.7, 99.95, 1000.0), funding=True)
+check("доджи отсекается", not ok and "доджи" in why, why)
+
+ok, why = m.false_signal_check(short_sig, with_last(flat_df(), 100.0, 100.05, 99.35, 99.4, 100.0), funding=True)
+check("слабый объём отсекается", not ok and "объём" in why, why)
+
+wall_long = {**long_sig, "entry": 100.0}   # пивот-хай 100.2 в 0.2R от входа
+ok, why = m.false_signal_check(wall_long, flat_df(), funding=False)
+check("вход «в стену» (до уровня 0.2R) отсекается", not ok and "уровня" in why, why)
+ok, why = m.false_signal_check(long_sig, flat_df(), funding=False)
+check("вход с запасом хода проходит", ok, why)
+
+ok, why = m.false_signal_check(short_sig, with_last(flat_df(), 100.0, 100.3, 99.7, 99.95, 1000.0), funding=False)
+check("пулбэк-режим: доджи не режется (свечные правила только для funding)", ok, why)
+
+# тренд H1 против сделки
+h1 = flat_df(300)
+h1["adx"] = 35.0
+_orig_trend = m.h1_trend
+m.h1_trend = lambda d: 1   # H1 растёт
+ok, why = m.false_signal_check(short_sig, good_short, df_h1=h1, funding=True)
+check("funding-шорт против сильного восходящего H1 отсекается", not ok and "тренд H1" in why, why)
+ok, why = m.false_signal_check({**long_sig}, with_last(flat_df(), 100.0, 100.75, 99.95, 100.7, 1000.0), df_h1=h1, funding=True)
+check("funding-лонг по тренду H1 проходит", ok, why)
+h1_weak = h1.copy(); h1_weak["adx"] = 20.0
+ok, why = m.false_signal_check(short_sig, good_short, df_h1=h1_weak, funding=True)
+check("слабый тренд H1 (ADX 20) не блокирует", ok, why)
+m.h1_trend = _orig_trend
+
+check("счётчики отсева ведутся", sum(m.FALSE_FILTER_STATS.values()) >= 6, dict(m.FALSE_FILTER_STATS))
+check("статус показывает отсев", "Фильтр ложных: ВКЛ" in m._ff_line() and "спайк" in m._ff_line())
+
+m.FALSE_FILTER = False
+ok, _ = m.false_signal_check(short_sig, with_last(flat_df(), 100.0, 102.0, 98.0, 99.0, 1000.0), funding=True)
+check("FALSE_FILTER=0 отключает фильтр", ok)
+m.FALSE_FILTER = True
+
+# интеграция: funding-скан и scan_once не падают с включённым фильтром
+m.STATE["active_signal"] = None; m.STATE["pending_signal"] = None
+m.SYMBOL_BLOCK.clear(); m.SYMBOL_COOLDOWN.clear()
+m.STATE["daily_pnl_r"] = 0.0; m.STATE["daily_date"] = m._utc_today()
+res = m.scan_funding_extremes(FundEx(), ["AAA/USDT:USDT"])
+check("funding-скан с фильтром отрабатывает без исключений", isinstance(res, list), len(res))
+
+class ScanEx(FundEx):
+    pass
+m.AUTO_MODE = False
+m.DAY_CHANGE["ZZZ/USDT:USDT"] = 1.5
+m.h1_trend = lambda d: 1
+last_close = ScanEx().d[-1][4]
+fake_sig = {"dir": 1, "side": "LONG", "entry": last_close, "stop": last_close - 1.0, "tp": last_close + 2.0,
+            "risk": 1.0, "ts": 99, "bars": 2, "sweep_depth_atr": 0.8, "atr": 0.5, "reason": None}
+m.find_pullback_signal = lambda df, t: dict(fake_sig)
+m.fetch_btc_context = lambda ex: {"ok": False}
+try:
+    out = m.scan_once(ScanEx(), ["ZZZ/USDT:USDT"])
+    check("scan_once с фильтром отрабатывает без исключений", isinstance(out, list), f"сигналов: {len(out)}")
+finally:
+    m.h1_trend = _orig_trend
+
+
+# бэктест с фильтром и без: фильтр может только убирать входы
+r_off = m.run_backtest(MultiEx(), "ETH/USDT:USDT", {"use_btc": False, "use_ff": False})
+r_on = m.run_backtest(MultiEx(), "ETH/USDT:USDT", {"use_btc": False, "use_ff": True})
+n_off, n_on = len(r_off.get("trades", [])), len(r_on.get("trades", []))
+check("бэктест: с фильтром входов не больше, чем без", r_on.get("ok") and r_off.get("ok") and n_on <= n_off, f"без FF: {n_off}, с FF: {n_on}")
+check("бэктест выводит флаг FF", "FF" in m.fmt_backtest(r_on) and "no-FF" in m.fmt_backtest(r_off))
 
 print(f"\nВсего пройдено проверок: {ok_count}")
