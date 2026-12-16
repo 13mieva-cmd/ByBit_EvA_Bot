@@ -81,7 +81,7 @@ _LIVE_CONFIRM_UNTIL = 0.0        # подтверждение перехода �
 MAX_PULLBACK_BARS = 8
 ATR_STOP_MULT = 0.15
 RR_TARGET = 2.0
-ACTIVE_HOURS = 18
+ACTIVE_HOURS = int(os.getenv("ACTIVE_HOURS", "24"))  # сколько часов бот сопровождает сделку
 PRICE_CHECK_SEC = 90
 SCAN_EVERY_SEC = int(os.getenv("SCAN_EVERY_SEC", "120"))  # скан каждые 2 минуты
 PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 45 мин
@@ -239,6 +239,8 @@ MARGIN_MODE = os.getenv("MARGIN_MODE", "isolated").strip()
 # История закрытых сделок за сессию (для «Мои сделки»)
 TRADE_HISTORY: list[dict] = []
 SYMBOL_COOLDOWN: dict[str, float] = {}  # symbol -> unix ts until blocked
+SIGNAL_BLOCK_HOURS = float(os.getenv("SIGNAL_BLOCK_HOURS", "24"))  # блок монеты после карточки/сделки
+SYMBOL_BLOCK: dict[str, float] = {}     # symbol -> unix ts, до которого новых сигналов по монете нет
 
 # symbol -> day change % (обновляется с вселенной)
 DAY_CHANGE: dict[str, float] = {}
@@ -1828,6 +1830,7 @@ def save_journal():
             "closed_today": STATE.get("closed_today"),
             "daily_date": str(STATE.get("daily_date") or _utc_today()),
             "active_signal": STATE.get("active_signal"),
+            "symbol_block": {k: v for k, v in SYMBOL_BLOCK.items() if v > time.time()},
         }
         tmp = STATS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -1855,6 +1858,13 @@ def load_journal():
             STATE["daily_pnl_r"] = float(data.get("daily_pnl_r") or 0.0)
             STATE["closed_today"] = int(data.get("closed_today") or 0)
             log(f"Дневной PnL восстановлен: {STATE['daily_pnl_r']:+.2f}R")
+        # блоки монет (24ч) переживают рестарт
+        now_t = time.time()
+        for sym, until in (data.get("symbol_block") or {}).items():
+            if float(until) > now_t:
+                SYMBOL_BLOCK[sym] = float(until)
+        if SYMBOL_BLOCK:
+            log(f"Восстановлено блоков монет: {len(SYMBOL_BLOCK)}")
         # активная позиция (если была)
         if data.get("active_signal"):
             STATE["active_signal"] = data["active_signal"]
@@ -2299,6 +2309,7 @@ def mark_signal_active(sig: dict):
         "sync_miss": 0,
     }
     STATE["pending_signal"] = None
+    block_symbol(sig["symbol"])  # сделка в работе → монета заблокирована на 24ч
     save_journal()
 
 
@@ -2793,6 +2804,7 @@ def check_active_signal(ex):
                     if trail < float(act["stop"]):
                         act["stop"] = trail
                 _sync_exchange_stop(act)
+                save_journal()
         except Exception as e:
             log("trail:", str(e)[:80])
 
@@ -3854,7 +3866,7 @@ def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
     out = []
     interval_id = int(time.time() // (8 * 3600))  # один сигнал на символ за funding-интервал (дедуп)
     for symbol in symbols[:80]:
-        if time.time() < SYMBOL_COOLDOWN.get(symbol, 0):
+        if time.time() < SYMBOL_COOLDOWN.get(symbol, 0) or is_symbol_blocked(symbol):
             continue
         try:
             fr = ex.fetch_funding_rate(symbol)
@@ -3953,6 +3965,8 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
 
     for symbol in symbols:
         # дешёвые фильтры — до сетевых запросов
+        if is_symbol_blocked(symbol):
+            continue
         cd_until = SYMBOL_COOLDOWN.get(symbol, 0)
         if cd_until and now_ts < cd_until:
             continue
@@ -4104,6 +4118,27 @@ def scan_once(ex, symbols: list[str]) -> list[dict]:
     return []
 
 
+def is_symbol_blocked(symbol: str) -> bool:
+    """Монета в 24-часовом блоке (по ней уже приходила карточка / идёт сделка)."""
+    until = SYMBOL_BLOCK.get(symbol, 0)
+    if until and time.time() < until:
+        return True
+    if until:
+        SYMBOL_BLOCK.pop(symbol, None)
+    return False
+
+
+def block_symbol(symbol: str, hours: float | None = None) -> None:
+    """Блок монеты на SIGNAL_BLOCK_HOURS (только продлевается, не сокращается). Сохраняется в журнал."""
+    h = SIGNAL_BLOCK_HOURS if hours is None else hours
+    if h <= 0:
+        return
+    new_until = time.time() + h * 3600
+    if new_until > SYMBOL_BLOCK.get(symbol, 0):
+        SYMBOL_BLOCK[symbol] = new_until
+        save_journal()
+
+
 def refresh_day_change(ex, symbols: list[str]) -> None:
     """Обновляет Δ24ч для дневного фильтра (раньше обновлялось только раз в 4 часа)."""
     tickers = ex.fetch_tickers()
@@ -4144,6 +4179,9 @@ def process_signal(s: dict, seen_ts: set) -> None:
         if key in seen_ts:
             return
         seen_ts.add(key)
+        if is_symbol_blocked(s["symbol"]):
+            log(f"Сигнал {s['symbol']} {s['side']} пропущен: монета в блоке {SIGNAL_BLOCK_HOURS:g}ч")
+            return
 
         text = fmt_signal(s)
         chart = s.get("chart_path")
@@ -4170,7 +4208,7 @@ def process_signal(s: dict, seen_ts: set) -> None:
             else:
                 s["traded"] = False
                 trade_line = f"⚠️ Авто-вход не удался: {trade_info.get('msg')}\nСигнал в сопровождении без позиции на бирже."
-            mark_signal_active(s)
+            mark_signal_active(s)  # внутри ставит блок монеты
             mode = "DEMO" if BYBIT_DEMO else "LIVE"
             send_telegram(
                 f"🤖 АВТОСДЕЛКА [{mode}]\n"
@@ -4187,6 +4225,7 @@ def process_signal(s: dict, seen_ts: set) -> None:
             if res:
                 STATE["signals_sent"] += 1
                 mark_signal_pending(s)
+                block_symbol(s["symbol"])  # карточка пришла → монета в блоке (повторов нет, даже при «Пропустить»)
                 log(f"Сигнал отправлен (ждёт кнопку): {s['symbol']} {s['side']}")
 
 
@@ -4296,9 +4335,11 @@ def scanner_loop():
                 process_signal(s, seen_ts)
 
             # --- ранние алерты: цена подходит (с графиком) ---
-            if EARLY_ENABLED and not FUNDING_SCAN_ONLY and not is_signal_active():
+            if EARLY_ENABLED and not FUNDING_SCAN_ONLY and not is_signal_active() and not is_pending():
                 try:
                     for sym, early in scan_early_warnings(ex, symbols):
+                        if is_symbol_blocked(sym):
+                            continue
                         text = fmt_early_warning(sym, early, early.get("day_pct"))
                         chart = early.get("chart_path")
                         base = sym.split("/")[0]
@@ -4752,6 +4793,19 @@ def handle_command(text: str):
             "Вернулись на DEMO\nОрдера → api-demo.bybit.com\nКлюч нужен из Demo Trading.",
             reply_markup=main_menu_keyboard(),
         )
+        return
+
+    if cmd in ("/blocks", "блоки"):
+        now_t = time.time()
+        rows = sorted(((s, u) for s, u in SYMBOL_BLOCK.items() if u > now_t), key=lambda x: x[1])
+        if not rows:
+            send_telegram("Заблокированных монет нет.", reply_markup=main_menu_keyboard())
+        else:
+            lines = [f"🔒 Блок монет ({SIGNAL_BLOCK_HOURS:g}ч после карточки):"]
+            for s_, u_ in rows:
+                left = (u_ - now_t) / 3600
+                lines.append(f"{s_.split('/')[0]}USDT — ещё {left:.1f}ч")
+            send_telegram("\n".join(lines), reply_markup=main_menu_keyboard())
         return
 
     if cmd in ("/reset", "сброс", "Сброс"):

@@ -300,9 +300,89 @@ m.AUTO_TRADE = False
 m.TRADE_ENABLED = True
 m.AUTO_MODE = True
 m.STATE["pending_signal"] = None
+m.SYMBOL_BLOCK.clear()
 called = {"open": 0}
 m.open_exchange_trade = lambda s: called.__setitem__("open", called["open"] + 1) or {"ok": False, "msg": "x"}
 m.process_signal({**s, "chart_path": None, "ts": 12345}, set())
 check("AUTO_TRADE=0 при AUTO_MODE=1 больше НЕ торгует без кнопки", called["open"] == 0 and m.STATE["pending_signal"] is not None)
+
+
+# ---------- 14. блок монеты на 24ч, повторы, сопровождение ----------
+m.AUTO_TRADE = False
+m.TRADE_ENABLED = True
+m.STATE["active_signal"] = None
+m.STATE["pending_signal"] = None
+m.SYMBOL_BLOCK.clear(); m.SYMBOL_COOLDOWN.clear()
+SENT.clear()
+base_sig = {**s, "symbol": "SOL/USDT:USDT", "chart_path": None}
+seen = set()
+m.process_signal({**base_sig, "ts": 1001}, seen)
+check("карточка отправлена", any("SOL" in t for t in SENT) and m.STATE["pending_signal"] is not None)
+check("монета заблокирована на 24ч после карточки", m.is_symbol_blocked("SOL/USDT:USDT"))
+left_h = (m.SYMBOL_BLOCK["SOL/USDT:USDT"] - time.time()) / 3600
+check("блок ≈ 24 часа", 23.9 < left_h <= 24.0, f"{left_h:.2f}ч")
+
+n_before = len(SENT)
+m.clear_pending()  # «Пропустить»
+m.process_signal({**base_sig, "ts": 1002}, seen)   # следующая свеча, тот же символ
+check("повтор по той же монете (новая свеча) НЕ приходит", len(SENT) == n_before and m.STATE["pending_signal"] is None)
+m.process_signal({**base_sig, "ts": 1002}, seen)
+check("тот же сигнал дважды — тоже нет", len(SENT) == n_before)
+
+m.process_signal({**base_sig, "symbol": "DOGE/USDT:USDT", "ts": 1003}, seen)
+check("другая монета не блокируется", m.STATE["pending_signal"] is not None and m.STATE["pending_signal"]["symbol"] == "DOGE/USDT:USDT")
+m.clear_pending()
+
+# сделка в работе
+m.STATE["active_signal"] = None
+act_sig = {**base_sig, "symbol": "ADA/USDT:USDT", "ts": 1004, "traded": False}
+m.mark_signal_active(act_sig)
+check("сделка в работе → монета в блоке", m.is_symbol_blocked("ADA/USDT:USDT"))
+n_before = len(SENT)
+m.process_signal({**base_sig, "symbol": "XRP/USDT:USDT", "ts": 1005}, seen)
+check("пока сделка в работе, новые карточки не приходят", len(SENT) == n_before and m.STATE["pending_signal"] is None)
+check("funding-скан молчит при сделке в работе", m.scan_funding_extremes(FundEx(), ["AAA/USDT:USDT"]) == [])
+m.fetch_last_price = _orig_flp
+m.close_active_signal("цель 2R", 2.0, 102.0)
+check("после закрытия сделки блок монеты остаётся", m.is_symbol_blocked("ADA/USDT:USDT"))
+m.SYMBOL_BLOCK.pop("AAA/USDT:USDT", None)
+m.SYMBOL_BLOCK["AAA/USDT:USDT"] = time.time() + 3600
+check("funding-скан пропускает заблокированную монету", m.scan_funding_extremes(FundEx(), ["AAA/USDT:USDT"]) == [])
+m.SYMBOL_BLOCK.pop("AAA/USDT:USDT")
+check("funding-скан снова видит монету без блока", len(m.scan_funding_extremes(FundEx(), ["AAA/USDT:USDT"])) == 1)
+
+# рестарт: блоки сохраняются
+m.save_journal()
+saved_blocks = dict(m.SYMBOL_BLOCK)
+m.SYMBOL_BLOCK.clear()
+m.load_journal()
+check("блоки переживают рестарт", m.is_symbol_blocked("SOL/USDT:USDT") and m.is_symbol_blocked("ADA/USDT:USDT"),
+      f"{len(m.SYMBOL_BLOCK)} шт.")
+
+# истечение блока
+m.SYMBOL_BLOCK["SOL/USDT:USDT"] = time.time() - 5
+check("истёкший блок снимается", not m.is_symbol_blocked("SOL/USDT:USDT") and "SOL/USDT:USDT" not in m.SYMBOL_BLOCK)
+m.STATE["pending_signal"] = None
+n_before = len(SENT)
+m.process_signal({**base_sig, "ts": 2001}, set())
+check("после 24ч сигнал по монете снова возможен", len(SENT) > n_before)
+m.clear_pending()
+
+# /blocks
+SENT.clear()
+m.handle_command("/blocks")
+check("/blocks показывает список", any("Блок монет" in t for t in SENT))
+
+# сопровождение сделки 24ч
+check("ACTIVE_HOURS по умолчанию 24", m.ACTIVE_HOURS == 24)
+m.STATE["active_signal"] = None
+a = new_act(sent_at=time.time() - 23 * 3600)
+m.get_trade_exchange = lambda: None
+m.AUTO_CLOSE_H1 = False
+m.check_active_signal(PxEx(100.0))
+check("сделка 23ч в работе — ещё сопровождается", m.STATE["active_signal"] is not None)
+a["sent_at"] = time.time() - 25 * 3600
+m.check_active_signal(PxEx(100.0))
+check("сделка 25ч — таймаут", m.STATE["active_signal"] is None and m.TRADE_HISTORY[-1]["reason"].startswith("таймаут"))
 
 print(f"\nВсего пройдено проверок: {ok_count}")
