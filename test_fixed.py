@@ -385,4 +385,86 @@ a["sent_at"] = time.time() - 25 * 3600
 m.check_active_signal(PxEx(100.0))
 check("сделка 25ч — таймаут", m.STATE["active_signal"] is None and m.TRADE_HISTORY[-1]["reason"].startswith("таймаут"))
 
+
+# ---------- 15. кнопки Вход / Выход, ранний вход ----------
+m.answer_callback = lambda *a, **k: None
+m._price_for = lambda act: float(act["entry"])
+m.open_exchange_trade = lambda sg: {"ok": True, "msg": "ok", "amount": 1.0, "order_id": "t1"}
+
+def cb(data):
+    return {"id": "1", "data": data, "message": {"chat": {"id": m.TG_CHAT}}}
+
+def reset_all():
+    m.STATE["active_signal"] = None; m.STATE["pending_signal"] = None
+    m.SYMBOL_BLOCK.clear(); m.EARLY_SIGNALS.clear(); SENT.clear()
+
+kp = m.signal_keyboard("pending", "SOL")
+texts = [b["text"] for row in kp["inline_keyboard"] for b in row]
+check("карточка сигнала: кнопки Вход / Выход / Пропустить", any("Вход" in t for t in texts) and any("Выход" in t for t in texts) and any("Пропустить" in t for t in texts), texts)
+ke = m.signal_keyboard("early", "SOL", "L")
+etexts = [b["text"] for row in ke["inline_keyboard"] for b in row]
+check("ранняя карточка: Вход заранее + Выход", any("Вход заранее" in t for t in etexts) and any("Выход" in t for t in etexts), etexts)
+alld = [b["callback_data"] for k in (kp, ke, m.signal_keyboard("active", "1000SHIB")) for row in k["inline_keyboard"] for b in row]
+check("callback_data ≤ 64 байт", all(len(d.encode()) <= 64 for d in alld), alld)
+
+early = {"side": "LONG", "dir": 1, "price": 100.0, "ema20": 99.8, "dist_atr": 0.3, "zone": 99.2, "atr": 0.5,
+         "ts": 123, "note": "цена подходит", "day_pct": 1.0}
+plan = m.build_early_plan("SOL/USDT:USDT", early)
+check("план раннего входа: стоп ниже, TP = 2R, plan_ok", plan["plan_ok"] and plan["stop"] < 100 < plan["tp"] and abs((plan["tp"] - 100) - 2 * plan["risk"]) < 1e-9, plan)
+check("стоп не ближе 1 ATR", plan["risk"] >= 0.5 - 1e-9)
+wide = m.build_early_plan("SOL/USDT:USDT", {**early, "zone": 90.0})
+check("слишком широкий стоп → кнопки входа нет", wide["plan_ok"] is False)
+short_plan = m.build_early_plan("SOL/USDT:USDT", {**early, "side": "SHORT", "dir": -1, "zone": 100.8})
+check("шорт: стоп выше, TP ниже", short_plan["stop"] > 100 > short_plan["tp"])
+txt = m.fmt_early_warning("SOL/USDT:USDT", {**early, **plan}, 1.0)
+check("текст ранней карточки показывает вход/стоп/TP и кнопку", "Вход заранее" in txt and "Стоп" in txt and "TP" in txt)
+
+# ранний вход
+reset_all()
+m._store_early_signal("SOL", "L", {**early, **plan})
+m.handle_callback(cb("eo:SOL:L"))
+act = m.STATE["active_signal"]
+check("«Вход заранее» открывает сделку", act is not None and act["symbol"] == "SOL/USDT:USDT" and act["traded"] is True)
+check("уровни из плана перенесены", abs(act["stop"] - plan["stop"]) < 1e-9 and abs(act["tp"] - plan["tp"]) < 1e-9)
+check("после раннего входа монета в блоке 24ч", m.is_symbol_blocked("SOL/USDT:USDT"))
+m._store_early_signal("ETH", "L", {**early, **plan, "symbol": "ETH/USDT:USDT"})
+m.handle_callback(cb("eo:ETH:L"))
+check("пока сделка идёт, второй ранний вход отклонён", m.STATE["active_signal"]["symbol"] == "SOL/USDT:USDT")
+
+# выход: чужая/старая карточка не закрывает текущую сделку
+m.handle_callback(cb("tc:ETH"))
+check("«Выход» на карточке другой монеты НЕ закрывает текущую сделку", m.STATE["active_signal"] is not None)
+m.handle_callback(cb("tc:SOL"))
+check("«Выход» на своей карточке закрывает сделку", m.STATE["active_signal"] is None and m.TRADE_HISTORY[-1]["reason"] == "закрыто кнопкой")
+m.handle_callback(cb("tc:SOL"))
+check("«Выход» без сделки безопасен", m.STATE["active_signal"] is None)
+
+# устаревшая ранняя карточка
+reset_all()
+m._store_early_signal("SOL", "L", {**early, **plan})
+m.EARLY_SIGNALS["SOL:L"]["at"] -= (m.EARLY_BUTTON_TTL_MIN + 1) * 60
+m.handle_callback(cb("eo:SOL:L"))
+check("просроченная ранняя карточка не открывает сделку", m.STATE["active_signal"] is None)
+m.handle_callback(cb("eo:NOPE:L"))
+check("неизвестная ранняя карточка не открывает сделку", m.STATE["active_signal"] is None)
+m.handle_callback(cb("eo:bad"))
+check("битая кнопка не роняет бота", True)
+
+# вход по карточке сигнала: привязка к монете
+reset_all()
+m.AUTO_TRADE = False
+m.process_signal({**base_sig, "symbol": "DOGE/USDT:USDT", "ts": 3001}, set())
+check("карточка DOGE ждёт решения", m.STATE["pending_signal"]["symbol"] == "DOGE/USDT:USDT")
+m.handle_callback(cb("to:XRP"))
+check("«Вход» на старой карточке XRP НЕ открывает DOGE", m.STATE["active_signal"] is None and m.STATE["pending_signal"] is not None)
+m.handle_callback(cb("to:DOGE"))
+check("«Вход» на карточке DOGE открывает сделку", m.STATE["active_signal"] is not None and m.STATE["active_signal"]["symbol"] == "DOGE/USDT:USDT")
+m.handle_callback(cb("trade_close"))
+check("старая кнопка trade_close по-прежнему работает", m.STATE["active_signal"] is None)
+reset_all()
+m.process_signal({**base_sig, "symbol": "DOGE/USDT:USDT", "ts": 3002}, set())
+m.handle_callback(cb("trade_open"))
+check("старая кнопка trade_open по-прежнему работает", m.STATE["active_signal"] is not None)
+m.handle_callback(cb("tc:DOGE"))
+
 print(f"\nВсего пройдено проверок: {ok_count}")

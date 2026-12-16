@@ -84,7 +84,7 @@ RR_TARGET = 2.0
 ACTIVE_HOURS = int(os.getenv("ACTIVE_HOURS", "24"))  # сколько часов бот сопровождает сделку
 PRICE_CHECK_SEC = 90
 SCAN_EVERY_SEC = int(os.getenv("SCAN_EVERY_SEC", "120"))  # скан каждые 2 минуты
-PENDING_TTL_SEC = 45 * 60   # сигнал без «Открыть» живёт 45 мин
+PENDING_TTL_SEC = 45 * 60   # сигнал без «Вход» живёт 45 мин
 
 # Фильтры ложных пробоев (false breakout)
 FB_MAX_SWEEP_ATR = float(os.getenv("FB_MAX_SWEEP_ATR", "1.8"))     # прокол не глубже N×ATR
@@ -108,6 +108,7 @@ LIQ_MAX_ALERTS_PER_SCAN = int(os.getenv("LIQ_MAX_ALERTS_PER_SCAN", "2"))
 EARLY_ENABLED = os.getenv("EARLY_ENABLED", "0").strip() == "1"
 EARLY_COOLDOWN_HOURS = float(os.getenv("EARLY_COOLDOWN_HOURS", "3"))
 EARLY_MAX_PER_SCAN = int(os.getenv("EARLY_MAX_PER_SCAN", "3"))
+EARLY_BUTTON_TTL_MIN = int(os.getenv("EARLY_BUTTON_TTL_MIN", "90"))  # сколько минут жива кнопка «Вход заранее»
 
 # Order Book Imbalance (стакан)
 OBI_ENABLED = os.getenv("OBI_ENABLED", "0").strip() == "1"
@@ -247,6 +248,7 @@ DAY_CHANGE: dict[str, float] = {}
 # (symbol, side) -> last alert time
 LIQ_SEEN: dict[tuple, float] = {}
 EARLY_SEEN: dict[tuple, float] = {}
+EARLY_SIGNALS: dict[str, dict] = {}   # 'BASE:L|S' -> {'sig': план входа, 'at': ts} для кнопки «Вход заранее»
 
 STATE = {
     "started": time.time(),
@@ -256,7 +258,7 @@ STATE = {
     "liq_alerts": 0,
     "last_error": "",
     "active_signal": None,    # открытая пользователем сделка
-    "pending_signal": None,   # сигнал ждёт кнопки «Открыть»
+    "pending_signal": None,   # сигнал ждёт кнопки «Вход»
     "daily_pnl_r": 0.0,
     "daily_date": None,
     "closed_today": 0,
@@ -332,19 +334,33 @@ def answer_callback(callback_id: str, text: str = "") -> None:
         log("answerCallback:", e)
 
 
-def signal_keyboard(kind: str = "pending") -> dict:
-    """kind: pending → Открыть/Пропустить; active → Закрыть."""
+def signal_keyboard(kind: str = "pending", base: str | None = None, tag: str | None = None) -> dict:
+    """
+    Кнопки карточек. base — тикер без USDT: кнопки привязаны к монете,
+    поэтому старая карточка не откроет/не закроет чужую сделку.
+      pending → Вход / Выход / Пропустить
+      early   → Вход заранее / Выход   (tag: L|S)
+      active  → Выход
+    """
+    close_data = f"tc:{base}" if base else "trade_close"
     if kind == "active":
+        return {"inline_keyboard": [[{"text": "🚪 Выход", "callback_data": close_data}]]}
+    if kind == "early":
         return {
             "inline_keyboard": [[
-                {"text": "🛑 Закрыть сделку", "callback_data": "trade_close"},
+                {"text": "✅ Вход заранее", "callback_data": f"eo:{base}:{tag}"},
+                {"text": "🚪 Выход", "callback_data": close_data},
             ]]
         }
+    open_data = f"to:{base}" if base else "trade_open"
     return {
-        "inline_keyboard": [[
-            {"text": "✅ Открыть сделку", "callback_data": "trade_open"},
-            {"text": "⏭ Пропустить", "callback_data": "trade_skip"},
-        ]]
+        "inline_keyboard": [
+            [
+                {"text": "✅ Вход", "callback_data": open_data},
+                {"text": "🚪 Выход", "callback_data": close_data},
+            ],
+            [{"text": "⏭ Пропустить", "callback_data": "trade_skip"}],
+        ]
     }
 
 
@@ -1359,7 +1375,7 @@ def fmt_early_warning(symbol: str, early: dict, day_pct: float | None) -> str:
     side = early["side"]
     emoji = "👀🟢" if side == "LONG" else "👀🔴"
     day_s = f"{day_pct:+.2f}%" if day_pct is not None else "н/д"
-    return (
+    head = (
         f"{emoji}  ВНИМАНИЕ · ЦЕНА ПОДХОДИТ\n"
         f"{'━' * 28}\n"
         f"{base}USDT  ·  возможен {side}\n"
@@ -1371,9 +1387,22 @@ def fmt_early_warning(symbol: str, early: dict, day_pct: float | None) -> str:
         f"• До зоны: {early['dist_atr']:.2f} ATR\n"
         f"• Ориентир зоны: {_fmt_price(early['zone'])}\n"
         f"\n"
-        f"Это ещё НЕ вход. Ждите снятие ликвидности\n"
-        f"и основную карточку с кнопками Открыть/Пропустить.\n"
-        f"⚠️ Наблюдение, не сигнал."
+    )
+    if early.get("plan_ok"):
+        return head + (
+            f"Вход заранее (по рынку, на ваш риск):\n"
+            f"• Вход ≈ {_fmt_price(early['entry'])}\n"
+            f"• Стоп {_fmt_price(early['stop'])}\n"
+            f"• TP {_fmt_price(early['tp'])} ({RR_TARGET:g}R)\n"
+            f"Кнопка «Вход заранее» откроет сделку со стопом и целью;\n"
+            f"«Выход» закроет её. Основная карточка по монете после\n"
+            f"входа приходить не будет (блок {SIGNAL_BLOCK_HOURS:g}ч).\n"
+            f"⚠️ Подтверждения sweep ещё нет — это наблюдение, не сигнал."
+        )
+    return head + (
+        "Это ещё НЕ вход. Ждите снятие ликвидности\n"
+        "и основную карточку с кнопками Вход/Пропустить.\n"
+        "⚠️ Наблюдение, не сигнал."
     )
 
 
@@ -1420,6 +1449,33 @@ def render_early_chart(df_m15: pd.DataFrame, symbol: str, early: dict) -> str | 
         return None
 
 
+def build_early_plan(symbol: str, early: dict) -> dict:
+    """
+    Уровни для входа ЗАРАНЕЕ (до подтверждения sweep): вход по рынку,
+    стоп за экстремумом зоны (−0.15 ATR), но не ближе 1 ATR; цель = RR_TARGET·R.
+    plan_ok=False, если стоп слишком широкий (риск > 4% цены) — тогда кнопки входа нет.
+    """
+    price = float(early["price"])
+    atr_v = float(early["atr"])
+    d = int(early["dir"])
+    zone = float(early["zone"])
+    if d == 1:
+        stop = min(zone - 0.15 * atr_v, price - 1.0 * atr_v)
+    else:
+        stop = max(zone + 0.15 * atr_v, price + 1.0 * atr_v)
+    risk = abs(price - stop)
+    plan_ok = risk > 0 and risk / price <= 0.04
+    return {
+        "symbol": symbol,
+        "trend": d,
+        "entry": price,
+        "stop": stop,
+        "risk": risk,
+        "tp": price + d * RR_TARGET * risk,
+        "plan_ok": plan_ok,
+    }
+
+
 def scan_early_warnings(ex, symbols: list[str]) -> list[tuple]:
     """Ищет подходы до основного сигнала. Не блокирует pending/active."""
     if not EARLY_ENABLED:
@@ -1448,6 +1504,7 @@ def scan_early_warnings(ex, symbols: list[str]) -> list[tuple]:
         if now - EARLY_SEEN.get(key, 0) < EARLY_COOLDOWN_HOURS * 3600:
             continue
         early["day_pct"] = day_pct
+        early.update(build_early_plan(symbol, early))
         early["chart_path"] = render_early_chart(df_m15, symbol, early)
         out.append((symbol, early))
     out.sort(key=lambda x: x[1]["dist_atr"])
@@ -3023,7 +3080,7 @@ def fmt_signal(sig: dict) -> str:
         f"Объём (без плеча): {qty:.5g} {base}\n"
         f"Расст. до стопа: {p(risk_dist)}  ({stop_pct:.2f}%)\n"
         f"\n"
-        f"Нажми «Открыть» — бот начнёт сопровождение.\n"
+        f"Нажми «Вход» — бот начнёт сопровождение.\n"
         f"«Пропустить» — сигнал сбросится, поиск продолжится.\n"
         f"\n"
         f"⚠️ Идея для проверки. Ставьте стоп.\n"
@@ -4217,11 +4274,11 @@ def process_signal(s: dict, seen_ts: set) -> None:
                 f"TP {_fmt_price(s['tp'])}\n"
                 f"{trade_line}\n"
                 f"Закрыть — кнопкой или /reset",
-                reply_markup=signal_keyboard("active"),
+                reply_markup=signal_keyboard("active", base),
             )
             log(f"AUTO: {s['symbol']} {s['side']} ok={trade_info.get('ok')} {trade_info.get('msg')}")
         else:
-            res = send_telegram(text, reply_markup=signal_keyboard("pending"))
+            res = send_telegram(text, reply_markup=signal_keyboard("pending", base))
             if res:
                 STATE["signals_sent"] += 1
                 mark_signal_pending(s)
@@ -4346,7 +4403,11 @@ def scanner_loop():
                         cap = f"👀 {base}USDT · цена подходит · {early['side']}"
                         if chart and os.path.isfile(chart):
                             send_telegram_photo(chart, cap)
-                        if send_telegram(text):
+                        tag = "L" if early["dir"] == 1 else "S"
+                        kb = signal_keyboard("early", base, tag) if early.get("plan_ok") else None
+                        if send_telegram(text, reply_markup=kb):
+                            if kb:
+                                _store_early_signal(base, tag, early)
                             EARLY_SEEN[(sym, early["side"])] = time.time()
                             log(f"Early: {sym} {early['side']} dist={early['dist_atr']:.2f}ATR")
                 except Exception as e:
@@ -4421,9 +4482,44 @@ HELP_TEXT = (
     "Переменные:\n"
     "• EARLY_ENABLED / LIQ_ENABLED / OBI_ENABLED\n"
     "• TRADE_ENABLED=1 + BYBIT_API_KEY/SECRET — ордера\n"
-    "• AUTO_TRADE=1 — вход без кнопки «Открыть»\n"
+    "• AUTO_TRADE=1 — вход без кнопки «Вход»\n"
     "• BYBIT_DEMO=1 — demo, 0 — live"
 )
+
+
+def _store_early_signal(base: str, tag: str, early: dict) -> None:
+    """Запоминает план для кнопки «Вход заранее» (чистим протухшие)."""
+    now_t = time.time()
+    for k in [k for k, v in EARLY_SIGNALS.items() if now_t - v["at"] > EARLY_BUTTON_TTL_MIN * 60]:
+        EARLY_SIGNALS.pop(k, None)
+    EARLY_SIGNALS[f"{base}:{tag}"] = {"sig": dict(early), "at": now_t}
+
+
+def _open_signal_flow(cq_id, sig: dict) -> None:
+    """Открывает сделку по сигналу (карточка сигнала или ранний вход) и сообщает итог."""
+    answer_callback(cq_id, "Открываю…")
+    base = sig["symbol"].split("/")[0]
+    trade_info = open_exchange_trade(sig)
+    if trade_info.get("ok"):
+        sig["traded"] = True
+        sig["trade_amount"] = trade_info.get("amount")
+        sig["order_id"] = trade_info.get("order_id")
+        trade_line = f"🏛 Биржа: {trade_info.get('msg')}\nOrder: {trade_info.get('order_id')}"
+    else:
+        sig["traded"] = False
+        trade_line = f"ℹ️ Ордер не отправлен: {trade_info.get('msg')}\n(сопровождение сигнала всё равно активно)"
+    mark_signal_active(sig)
+    mode = "DEMO" if BYBIT_DEMO else "LIVE"
+    send_telegram(
+        f"✅ Сделка принята: {base}USDT {sig['side']} [{mode}]\n"
+        f"Вход ≈ {_fmt_price(sig['entry'])} | Стоп {_fmt_price(sig['stop'])} | "
+        f"TP {_fmt_price(sig['tp'])}\n"
+        f"{trade_line}\n"
+        f"Бот следит за TP/SL и опасностью.\n"
+        f"Закрыть — кнопкой «Выход» или /reset",
+        reply_markup=signal_keyboard("active", base),
+    )
+    log(f"Open: {sig['symbol']} {sig['side']} traded={sig.get('traded')} {trade_info.get('msg')}")
 
 
 def handle_callback(cq: dict):
@@ -4434,38 +4530,45 @@ def handle_callback(cq: dict):
     if str(chat.get("id")) != TG_CHAT:
         return
 
-    if data == "trade_open":
+    # ---- Вход по карточке сигнала ----
+    if data == "trade_open" or data.startswith("to:"):
+        expect = data[3:] if data.startswith("to:") else None
         pend = STATE.get("pending_signal") if is_pending() else None  # учитываем TTL
         if not pend:
             answer_callback(cq_id, "Сигнал уже неактуален")
             send_telegram("Нет сигнала, ожидающего открытия (или он устарел).")
             return
+        if expect and pend["symbol"].split("/")[0] != expect:
+            answer_callback(cq_id, "Карточка устарела")
+            send_telegram(f"Эта карточка ({expect}) устарела. Сейчас ждёт решения: {pend['symbol'].split('/')[0]}USDT.")
+            return
         if is_signal_active():
             answer_callback(cq_id, "Уже есть открытая сделка")
             return
-        answer_callback(cq_id, "Открываю…")
-        base = pend["symbol"].split("/")[0]
-        trade_info = open_exchange_trade(pend)
-        if trade_info.get("ok"):
-            pend["traded"] = True
-            pend["trade_amount"] = trade_info.get("amount")
-            pend["order_id"] = trade_info.get("order_id")
-            trade_line = f"🏛 Биржа: {trade_info.get('msg')}\nOrder: {trade_info.get('order_id')}"
-        else:
-            pend["traded"] = False
-            trade_line = f"ℹ️ Ордер не отправлен: {trade_info.get('msg')}\n(сопровождение сигнала всё равно активно)"
-        mark_signal_active(pend)
-        mode = "DEMO" if BYBIT_DEMO else "LIVE"
-        send_telegram(
-            f"✅ Сделка принята: {base}USDT {pend['side']} [{mode}]\n"
-            f"Вход ≈ {_fmt_price(pend['entry'])} | Стоп {_fmt_price(pend['stop'])} | "
-            f"TP {_fmt_price(pend['tp'])}\n"
-            f"{trade_line}\n"
-            f"Бот следит за TP/SL и опасностью.\n"
-            f"Закрыть — кнопкой или /reset",
-            reply_markup=signal_keyboard("active"),
-        )
-        log(f"Open: {pend['symbol']} {pend['side']} traded={pend.get('traded')} {trade_info.get('msg')}")
+        _open_signal_flow(cq_id, pend)
+
+    # ---- Вход ЗАРАНЕЕ по ранней карточке ----
+    elif data.startswith("eo:"):
+        parts = data.split(":")
+        if len(parts) != 3:
+            answer_callback(cq_id, "Неверная кнопка")
+            return
+        _, base, tag = parts
+        rec = EARLY_SIGNALS.get(f"{base}:{tag}")
+        if not rec or time.time() - rec["at"] > EARLY_BUTTON_TTL_MIN * 60:
+            EARLY_SIGNALS.pop(f"{base}:{tag}", None)
+            answer_callback(cq_id, "Карточка устарела")
+            send_telegram(f"Карточка {base} устарела (кнопка живёт {EARLY_BUTTON_TTL_MIN} мин). Дождитесь новой.")
+            return
+        if is_signal_active():
+            answer_callback(cq_id, "Уже есть открытая сделка")
+            return
+        EARLY_SIGNALS.pop(f"{base}:{tag}", None)
+        sig = dict(rec["sig"])
+        sig["reason"] = None
+        sig["bars"] = 0
+        sig["ts"] = int(time.time())
+        _open_signal_flow(cq_id, sig)
 
     elif data == "trade_skip":
         pend = STATE.get("pending_signal")
@@ -4478,10 +4581,17 @@ def handle_callback(cq: dict):
             send_telegram("Нечего пропускать.")
         log("Сигнал пропущен пользователем")
 
-    elif data == "trade_close":
+    # ---- Выход ----
+    elif data == "trade_close" or data.startswith("tc:"):
+        expect = data[3:] if data.startswith("tc:") else None
         act = STATE.get("active_signal")
         if not act:
             answer_callback(cq_id, "Нет открытой сделки")
+            return
+        act_base = act["symbol"].split("/")[0]
+        if expect and act_base != expect:
+            answer_callback(cq_id, "Эта сделка уже не активна")
+            send_telegram(f"Карточка {expect} неактуальна. Сейчас в работе: {act_base}USDT {act['side']} (кнопка «Выход» на её карточке).")
             return
         answer_callback(cq_id, "Закрываю…")
         if act.get("traded"):
@@ -4725,7 +4835,7 @@ def handle_command(text: str):
         TRADE_ENABLED = True
         send_telegram(
             "🤖 Авто-торговля ВКЛ\n"
-            "Новые сигналы будут открываться на бирже без кнопки «Открыть».\n"
+            "Новые сигналы будут открываться на бирже без кнопки «Вход».\n"
             f"Режим: {'DEMO' if BYBIT_DEMO else 'LIVE ⚠️'}\n"
             "Нужны BYBIT_API_KEY / SECRET в Railway.",
             reply_markup=main_menu_keyboard(),
@@ -4735,7 +4845,7 @@ def handle_command(text: str):
     if cmd in ("отключить авто-торговлю", "Отключить авто-торговлю"):
         AUTO_TRADE = False
         send_telegram(
-            "Авто-торговля ВЫКЛ\nСигналы снова ждут кнопку «Открыть».",
+            "Авто-торговля ВЫКЛ\nСигналы снова ждут кнопку «Вход».",
             reply_markup=main_menu_keyboard(),
         )
         return
