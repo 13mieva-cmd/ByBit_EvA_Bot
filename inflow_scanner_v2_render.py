@@ -52,6 +52,14 @@ CHART_DIR.mkdir(parents=True, exist_ok=True)
 TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
 TG_CHAT = os.getenv("TG_CHAT", "").strip()
 EXCHANGE = os.getenv("EXCHANGE", "bybit").strip()
+# STRICT_MODE=1 (по умолчанию): более строгие дефолты фильтров. Любой параметр можно переопределить через env;
+# STRICT_MODE=0 возвращает прежние (мягкие) значения.
+STRICT_MODE = os.getenv("STRICT_MODE", "1").strip() == "1"
+
+
+def _sd(name: str, strict_val, normal_val) -> str:
+    return os.getenv(name, str(strict_val if STRICT_MODE else normal_val))
+
 BALANCE = float(os.getenv("BALANCE", "1000"))
 RISK_PCT = float(os.getenv("RISK_PCT", "0.25"))
 DAILY_LOSS_LIMIT_PCT = float(os.getenv("DAILY_LOSS_LIMIT_PCT", "1.0"))
@@ -63,8 +71,8 @@ MIN_VOLUME = float(os.getenv("MIN_VOLUME", "10000000"))    # 10 млн USDT су
 TOP_N = int(os.getenv("TOP_N", "400"))                     # до 300 пар
 MIN_CHANGE_PCT = float(os.getenv("MIN_CHANGE_PCT", "0.8")) # мин. |Δ| за 24ч, % — монета «в игре»
 MIN_ATR_PCT = float(os.getenv("MIN_ATR_PCT", "0.20"))      # мин. ATR%/close на M15
-ADX_MIN = float(os.getenv("ADX_MIN", "18"))  # не торговать боковик
-FUNDING_EXTREME = float(os.getenv("FUNDING_EXTREME", "0.0010"))  # 0.10% за 8ч — толпа перегрета
+ADX_MIN = float(_sd("ADX_MIN", 22, 18))  # не торговать боковик
+FUNDING_EXTREME = float(_sd("FUNDING_EXTREME", "0.0015", "0.0010"))  # 0.10% за 8ч — толпа перегрета
 FUNDING_SCAN_ONLY = os.getenv("FUNDING_SCAN_ONLY", "1").lower() in ("1", "true", "yes", "on")
 FUNDING_EXIT = float(os.getenv("FUNDING_EXIT", "0.0003"))  # выход когда |funding| < 0.03%
 
@@ -92,7 +100,7 @@ FB_MIN_WICK_ATR = float(os.getenv("FB_MIN_WICK_ATR", "0.40"))      # мин. ф�
 FB_MIN_RECLAIM_ATR = float(os.getenv("FB_MIN_RECLAIM_ATR", "0.25")) # мин. возврат внутрь
 FB_MAX_BARS_AFTER = int(os.getenv("FB_MAX_BARS_AFTER", "4"))       # reclaim не позже N свечей
 FB_REQUIRE_VOL = os.getenv("FB_REQUIRE_VOL", "1").strip() == "1"   # объём на reclaim ≥ avg
-FB_VOL_MULT = float(os.getenv("FB_VOL_MULT", "1.15"))
+FB_VOL_MULT = float(_sd("FB_VOL_MULT", 1.3, 1.15))
 FB_REQUIRE_CLOSE_INSIDE = os.getenv("FB_REQUIRE_CLOSE_INSIDE", "1").strip() == "1"
 FB_CONF_BODY_MIN = float(os.getenv("FB_CONF_BODY_MIN", "0.25"))    # тело conf ≥ N×ATR
 
@@ -124,15 +132,15 @@ OI_DELTA_MIN_PCT = float(os.getenv("OI_DELTA_MIN_PCT", "-2.0"))  # OI не до�
 OI_DELTA_LOOKBACK = int(os.getenv("OI_DELTA_LOOKBACK", "3"))      # последние N часовых свечей
 
 # Hard Taker / CVD gate
-TAKER_GATE_ENABLED = os.getenv("TAKER_GATE_ENABLED", "0").strip() == "1"
+TAKER_GATE_ENABLED = _sd("TAKER_GATE_ENABLED", 1, 0).strip() == "1"
 TAKER_MIN_LONG = float(os.getenv("TAKER_MIN_LONG", "0.52"))       # доля taker-buy для лонга
 TAKER_MAX_SHORT = float(os.getenv("TAKER_MAX_SHORT", "0.48"))     # для шорта
 TAKER_LOOKBACK_MIN = int(os.getenv("TAKER_LOOKBACK_MIN", "30"))   # минут истории сделок
 
 # L2 Execution Engine — стакан перед ордером
 L2_ENABLED = os.getenv("L2_ENABLED", "1").strip() == "1"
-L2_MAX_SPREAD_BPS = float(os.getenv("L2_MAX_SPREAD_BPS", "8"))
-L2_MIN_DEPTH_USDT = float(os.getenv("L2_MIN_DEPTH_USDT", "5000"))
+L2_MAX_SPREAD_BPS = float(_sd("L2_MAX_SPREAD_BPS", 5, 8))
+L2_MIN_DEPTH_USDT = float(_sd("L2_MIN_DEPTH_USDT", 10000, 5000))
 L2_MAX_WALL_MULT = float(os.getenv("L2_MAX_WALL_MULT", "4.0"))
 L2_MIN_OBI = float(os.getenv("L2_MIN_OBI", "0.05"))
 L2_USE_LIMIT = os.getenv("L2_USE_LIMIT", "1").strip() == "1"
@@ -143,7 +151,7 @@ L2_LIMIT_TIMEOUT_SEC = float(os.getenv("L2_LIMIT_TIMEOUT_SEC", "12"))
 SMC_ENABLED = os.getenv("SMC_ENABLED", "1").strip() == "1"
 SMC_SWING_LEFT = int(os.getenv("SMC_SWING_LEFT", "5"))      # окно свинга влево
 SMC_SWING_RIGHT = int(os.getenv("SMC_SWING_RIGHT", "5"))    # вправо (длиннее «3 свечи»)
-SMC_REQUIRE_BOS = os.getenv("SMC_REQUIRE_BOS", "0").strip() == "1"
+SMC_REQUIRE_BOS = _sd("SMC_REQUIRE_BOS", 1, 0).strip() == "1"
 SMC_REQUIRE_ZONE = os.getenv("SMC_REQUIRE_ZONE", "0").strip() == "1"  # OB или FVG или OTE
 SMC_OTE_LO = float(os.getenv("SMC_OTE_LO", "0.62"))
 SMC_OTE_HI = float(os.getenv("SMC_OTE_HI", "0.79"))
@@ -152,12 +160,12 @@ SMC_OTE_HI = float(os.getenv("SMC_OTE_HI", "0.79"))
 BTC_FILTER = os.getenv("BTC_FILTER", "1").strip() == "1"
 # --- фильтр ложных сигналов (общий для funding и пулбэка) ---
 FALSE_FILTER = os.getenv("FALSE_FILTER", "1").strip() == "1"
-SPIKE_ATR_MULT = float(os.getenv("SPIKE_ATR_MULT", "2.5"))      # свеча шире N ATR = новостной спайк
-ROOM_MIN_R = float(os.getenv("ROOM_MIN_R", "1.0"))              # минимум R до ближайшего пивота против сделки
+SPIKE_ATR_MULT = float(_sd("SPIKE_ATR_MULT", 2.0, 2.5))      # свеча шире N ATR = новостной спайк
+ROOM_MIN_R = float(_sd("ROOM_MIN_R", 1.5, 1.0))              # минимум R до ближайшего пивота против сделки
 ROOM_LOOKBACK_BARS = int(os.getenv("ROOM_LOOKBACK_BARS", "96")) # окно поиска уровней (M15)
-CONFIRM_MIN_BODY = float(os.getenv("CONFIRM_MIN_BODY", "0.3"))  # тело подтверждающей свечи ≥ доли диапазона
-CONFIRM_VOL_MULT = float(os.getenv("CONFIRM_VOL_MULT", "0.8"))  # объём подтверждения ≥ доли средней
-TREND_ADX_BLOCK = float(os.getenv("TREND_ADX_BLOCK", "28"))     # funding-контртренд блокируем при ADX H1 ≥
+CONFIRM_MIN_BODY = float(_sd("CONFIRM_MIN_BODY", 0.45, 0.3))  # тело подтверждающей свечи ≥ доли диапазона
+CONFIRM_VOL_MULT = float(_sd("CONFIRM_VOL_MULT", 1.0, 0.8))  # объём подтверждения ≥ доли средней
+TREND_ADX_BLOCK = float(_sd("TREND_ADX_BLOCK", 25, 28))     # funding-контртренд блокируем при ADX H1 ≥
 FALSE_FILTER_STATS: dict[str, int] = {}
 BTC_STORM_PCT = float(os.getenv("BTC_STORM_PCT", "1.2"))
 BTC_STORM_BARS = int(os.getenv("BTC_STORM_BARS", "3"))
@@ -186,7 +194,7 @@ BE_AFTER_PARTIAL = os.getenv("BE_AFTER_PARTIAL", "1").strip() == "1"  # стоп
 AUTO_CLOSE_H1 = os.getenv("AUTO_CLOSE_H1", "1").strip() == "1"  # закрыть при развороте H1
 TRAIL_AFTER_PARTIAL = os.getenv("TRAIL_AFTER_PARTIAL", "1").strip() == "1"
 TRAIL_ATR_MULT = float(os.getenv("TRAIL_ATR_MULT", "1.0"))
-SYMBOL_COOLDOWN_MIN = float(os.getenv("SYMBOL_COOLDOWN_MIN", "45"))  # пауза после стопа
+SYMBOL_COOLDOWN_MIN = float(_sd("SYMBOL_COOLDOWN_MIN", 90, 45))  # пауза после стопа
 
 # Самообучение (безопасное)
 LEARN_ENABLED = os.getenv("LEARN_ENABLED", "1").strip() == "1"
@@ -204,11 +212,16 @@ QUALITY_REQUIRE_SMC = os.getenv("QUALITY_REQUIRE_SMC", "1").strip() == "1"
 
 # Полная автономия
 AUTO_MODE = os.getenv("AUTO_MODE", "1").strip() == "1"          # 1 = полностью автономно
-AUTO_MIN_QUALITY = float(os.getenv("AUTO_MIN_QUALITY", "3"))    # минимум качества (шкала 0–5, нормируется по доступным проверкам)
-AUTO_PAUSE_WINDOW = int(os.getenv("AUTO_PAUSE_WINDOW", "8"))    # смотреть последние N сделок
-AUTO_PAUSE_EXPECTANCY = float(os.getenv("AUTO_PAUSE_EXPECTANCY", "-0.10"))
+AUTO_MIN_QUALITY = float(_sd("AUTO_MIN_QUALITY", 3.7, 3))    # минимум качества (шкала 0–5, нормируется по доступным проверкам)
+AUTO_PAUSE_WINDOW = int(_sd("AUTO_PAUSE_WINDOW", 6, 8))    # смотреть последние N сделок
+AUTO_PAUSE_EXPECTANCY = float(_sd("AUTO_PAUSE_EXPECTANCY", "-0.05", "-0.10"))
 AUTO_RESUME_EXPECTANCY = float(os.getenv("AUTO_RESUME_EXPECTANCY", "0.0"))
 AUTO_PAUSED = False  # runtime flag
+AUTO_PAUSE_HOURS = float(os.getenv("AUTO_PAUSE_HOURS", "6"))   # пауза автоматически заканчивается
+AUTO_PAUSED_AT = 0.0
+AUTO_RESUME_TS = 0.0   # после возобновления считаем только новые сделки
+PERSIST_SCANS = int(_sd("PERSIST_SCANS", 2, 1))  # сигнал должен продержаться N сканов подряд, прежде чем придёт карточка
+SIGNAL_CANDIDATES: dict[tuple, dict] = {}
 
 # Hyperliquid whale filter
 WHALE_FILTER = os.getenv("WHALE_FILTER", "0").strip() == "1"
@@ -3644,16 +3657,27 @@ def learn_global_stats(window: int = LEARN_WINDOW) -> dict:
 
 
 def auto_should_pause() -> bool:
-    """Пауза, если последние сделки плохие."""
-    global AUTO_PAUSED
+    """
+    Пауза, если последние сделки плохие. Пауза заканчивается через AUTO_PAUSE_HOURS
+    (раньше при паузе новых сделок не было, история не менялась — и бот не возобновлялся никогда).
+    После возобновления в окно попадают только новые сделки.
+    """
+    global AUTO_PAUSED, AUTO_PAUSED_AT, AUTO_RESUME_TS
     if not AUTO_MODE:
         return False
-    rows = TRADE_HISTORY[-AUTO_PAUSE_WINDOW:]
+    now_t = time.time()
+    if AUTO_PAUSED and now_t - AUTO_PAUSED_AT >= AUTO_PAUSE_HOURS * 3600:
+        AUTO_PAUSED = False
+        AUTO_RESUME_TS = now_t
+        log(f"AUTO: пауза закончилась через {AUTO_PAUSE_HOURS:g}ч — возобновляем, счёт серии с нуля")
+    rows = [h for h in TRADE_HISTORY if float(h.get("ts") or 0) >= AUTO_RESUME_TS][-AUTO_PAUSE_WINDOW:]
     if len(rows) < AUTO_PAUSE_WINDOW:
         return AUTO_PAUSED
     s = sum(float(h.get("pnl_r") or 0) for h in rows)
     exp = s / len(rows)
     if exp < AUTO_PAUSE_EXPECTANCY:
+        if not AUTO_PAUSED:
+            AUTO_PAUSED_AT = now_t
         AUTO_PAUSED = True
         return True
     if AUTO_PAUSED and exp >= AUTO_RESUME_EXPECTANCY:
@@ -4002,14 +4026,15 @@ def false_signal_check(sig: dict, df_m15: pd.DataFrame, ex=None, df_h1: pd.DataF
 
 
 def _ff_line() -> str:
+    mode = "СТРОГИЙ" if STRICT_MODE else "обычный"
     if not FALSE_FILTER:
-        return "Фильтр ложных: ВЫКЛ\n"
+        return f"Фильтры: {mode} · ложные: ВЫКЛ\n"
     names = {"spike": "спайк", "room": "нет запаса", "candle": "свеча", "volume": "объём",
              "trend": "контртренд", "btc": "BTC"}
     if not FALSE_FILTER_STATS:
-        return "Фильтр ложных: ВКЛ (отсеяно 0)\n"
+        return f"Фильтры: {mode} · ложные: ВКЛ (отсеяно 0)\n"
     parts = ", ".join(f"{names.get(k, k)} {v}" for k, v in sorted(FALSE_FILTER_STATS.items()))
-    return f"Фильтр ложных: ВКЛ (отсеяно: {parts})\n"
+    return f"Фильтры: {mode} · ложные: ВКЛ (отсеяно: {parts})\n"
 
 
 def scan_funding_extremes(ex, symbols: list[str]) -> list[dict]:
@@ -4349,6 +4374,32 @@ def _price_for(act: dict) -> float:
     return float(act.get("entry") or 0)
 
 
+def persistence_ok(s: dict) -> bool:
+    """
+    Сигнал должен появиться в PERSIST_SCANS сканах подряд (по одной монете и стороне),
+    иначе это одноразовая вспышка. Окно: два интервала скана + минута.
+    """
+    if PERSIST_SCANS <= 1:
+        return True
+    now_t = time.time()
+    window = 2 * SCAN_EVERY_SEC + 60
+    for k in [k for k, v in SIGNAL_CANDIDATES.items() if now_t - v["last"] > window]:
+        SIGNAL_CANDIDATES.pop(k, None)
+    key = (s["symbol"], s["side"])
+    rec = SIGNAL_CANDIDATES.get(key)
+    if rec is None:
+        rec = {"count": 0, "last": now_t}
+        SIGNAL_CANDIDATES[key] = rec
+    if now_t - rec["last"] >= 1.0 or rec["count"] == 0:
+        rec["count"] += 1
+        rec["last"] = now_t
+    if rec["count"] < PERSIST_SCANS:
+        log(f"Кандидат {s['symbol']} {s['side']}: ждём подтверждения ({rec['count']}/{PERSIST_SCANS} сканов)")
+        return False
+    SIGNAL_CANDIDATES.pop(key, None)
+    return True
+
+
 def process_signal(s: dict, seen_ts: set) -> None:
     """Отправка сигнала + (опционально) автовход. Под общей блокировкой состояния."""
     with STATE_LOCK:
@@ -4356,6 +4407,11 @@ def process_signal(s: dict, seen_ts: set) -> None:
             return
         key = (s["symbol"], s["side"], s["ts"])
         if key in seen_ts:
+            return
+        if is_symbol_blocked(s["symbol"]):
+            log(f"Сигнал {s['symbol']} {s['side']} пропущен: монета в блоке {SIGNAL_BLOCK_HOURS:g}ч")
+            return
+        if not persistence_ok(s):
             return
         seen_ts.add(key)
         if is_symbol_blocked(s["symbol"]):

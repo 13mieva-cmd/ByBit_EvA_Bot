@@ -4,6 +4,7 @@ import pandas as pd
 
 os.environ["STATS_FILE"] = os.path.join(tempfile.mkdtemp(), "journal.json")
 os.environ["TRADE_ENABLED"] = "1"
+os.environ["STRICT_MODE"] = "0"  # этот набор проверяет базовую логику на мягких порогах; строгий режим — test_strict.py
 spec = importlib.util.spec_from_file_location("m", os.path.join(os.path.dirname(os.path.abspath(__file__)), "inflow_scanner_v2_render.py"))
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -532,7 +533,7 @@ check("слабый тренд H1 (ADX 20) не блокирует", ok, why)
 m.h1_trend = _orig_trend
 
 check("счётчики отсева ведутся", sum(m.FALSE_FILTER_STATS.values()) >= 6, dict(m.FALSE_FILTER_STATS))
-check("статус показывает отсев", "Фильтр ложных: ВКЛ" in m._ff_line() and "спайк" in m._ff_line())
+check("статус показывает отсев", "ложные: ВКЛ" in m._ff_line() and "спайк" in m._ff_line())
 
 m.FALSE_FILTER = False
 ok, _ = m.false_signal_check(short_sig, with_last(flat_df(), 100.0, 102.0, 98.0, 99.0, 1000.0), funding=True)
