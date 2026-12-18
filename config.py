@@ -29,8 +29,8 @@ USE_DEMO = MODE == "DEMO"
 LIVE_ALLOWED = MODE == "MAINNET" and os.environ.get("BOT_LIVE_CONFIRM") == "REAL_USDT"
 if MODE == "MAINNET" and not LIVE_ALLOWED:
     raise ValueError("MAINNET требует отдельного подтверждения запуска")
-TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TG_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN", "") or os.getenv("TG_TOKEN", "")).strip()
+TG_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID", "") or os.getenv("TG_CHAT", "")).strip()
 
 ENDPOINTS = {
     "DEMO": {
