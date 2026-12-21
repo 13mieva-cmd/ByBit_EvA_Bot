@@ -96,6 +96,18 @@ def export(db,chat):
     body=f'--EVAfile\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat}\r\n--EVAfile\r\nContent-Disposition: form-data; name="document"; filename="EVA.csv"\r\nContent-Type: text/csv\r\n\r\n'+out.getvalue()+'\r\n--EVAfile--\r\n'
     call('sendDocument',body.encode())
 
+def read_updates(params):
+    global healthy
+    import ssl
+    for attempt in range(3):
+        try:return call('getUpdates',params)
+        except ssl.SSLError:
+            raise
+        except OSError:
+            healthy=0
+            if attempt==2:raise
+            time.sleep(.4*(attempt+1))
+
 def poll(path,armed):
     global healthy
     db=sqlite3.connect(path,timeout=10)
@@ -110,10 +122,8 @@ def poll(path,armed):
                     log('telegram_webhook_present')
                     raise RuntimeError()
             params=dict(offset=get(db,'@offset',0),timeout=2,allowed_updates=['message'])
-            try:updates=call('getUpdates',params)
-            except (TimeoutError,ConnectionError):
-                healthy=0
-                updates=call('getUpdates',params)
+            updates=read_updates(params)
+            if delay>2:log('telegram_restored_paused')
             healthy=time.monotonic()+20
             if delay==2 and not get(db,'@panel'):
                 log('telegram_poll_ok',message='EVA Telegram polling ready')

@@ -354,6 +354,9 @@ def main():
                 if not get(db,'@ready'):
                     require((not ps or get(db,"@until")) and account()[0]>0)
                     public('tickers',symbol='BTCUSDT')
+                    if not micro.running:
+                        initial=[x['symbol'] for x in select_coins(public('tickers'))]
+                        if initial:micro.subscribe(initial)
                     if not get(db,'@ready'):
                         log('ready_paused',message='EVA DEMO ready paused')
                         save(db,'@ready',True)

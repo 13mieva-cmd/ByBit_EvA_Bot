@@ -57,3 +57,9 @@ class TestMicro(TestCase):
             self.assertEqual(eva.candles('ABCUSDT',T),(True,None))
         with patch.object(eva,'public',return_value=raw[:-1]),patch.object(eva,'now',return_value=T+10000),patch('time.sleep'):
             self.assertEqual(eva.candles('ABCUSDT',T),(False,None))
+    def test_transport(self):
+        with patch.object(panel,'call',side_effect=[OSError(),ConnectionResetError(),[]]),patch('time.sleep'):
+            self.assertEqual(panel.read_updates({}),[])
+        with patch.object(panel,'call',side_effect=RuntimeError()) as call:
+            with self.assertRaises(RuntimeError):panel.read_updates({})
+            call.assert_called_once()
