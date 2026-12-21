@@ -37,12 +37,23 @@ def capacity(n,equity,free):
 
 def account():
     mode=api('account/info')['marginMode']
-    if mode!='ISOLATED_MARGIN':
+    if mode not in ('REGULAR_MARGIN','ISOLATED_MARGIN'):
         log('demo_margin_block',mode=mode if mode in ('REGULAR_MARGIN','PORTFOLIO_MARGIN') else 'unknown')
         raise RuntimeError('margin')
     w,=api('account/wallet-balance',accountType='UNIFIED')['list']
     require(w['accountType']=='UNIFIED')
-    return isolated_funds(w['coin'])
+    eq,free=isolated_funds(w['coin'])
+    require(eq.is_finite() and eq>0 and free.is_finite() and free>=0)
+    if mode=='REGULAR_MARGIN':
+        total=D(w['totalEquity'])
+        available=D(w['totalAvailableBalance'])
+        usdt,=[x for x in w['coin'] if x['coin']=='USDT']
+        usd=D(usdt['usdValue'])
+        require(all(z.is_finite() for z in (total,available,usd)) and total>0 and available>=0 and usd>0)
+        conversion=max(D(1),usd/eq)
+        eq=min(eq,total/conversion)
+        free=min(free,eq,available/conversion)
+    return eq,free
 
 def positions():
     ps={}

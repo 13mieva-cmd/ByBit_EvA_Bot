@@ -83,3 +83,10 @@ class T(unittest.TestCase):
  def test_account_block(self):
     with patch.object(e,'api',return_value={'marginMode':'PORTFOLIO_MARGIN'}):
         self.assertRaises(RuntimeError,e.account)
+ def test_cross(self):
+    w=dict(accountType='UNIFIED',coin=[dict(coin='USDT',usdValue='1000')],totalEquity='2000',totalAvailableBalance='85')
+    with patch.object(e,'api',side_effect=[{'marginMode':'REGULAR_MARGIN'},{'list':[w]}]),patch.object(e,'isolated_funds',return_value=(D(1000),D(900))):
+        self.assertEqual(e.account(),(D(1000),D(85)))
+ def test_portfolio_denied(self):
+    with patch.object(e,'api',return_value={'marginMode':'PORTFOLIO_MARGIN'}):
+        self.assertRaises(RuntimeError,e.account)
