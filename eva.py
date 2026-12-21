@@ -1,4 +1,5 @@
 """EVA week — private traffic only to Bybit Demo."""
+import phase
 import micro
 import argparse,fcntl,sqlite3,sys,pathlib
 from transport import api,rows,request,require,flat_leverage,now,log,isolated_funds,D,os,time,json,urlencode,hashlib
@@ -110,7 +111,8 @@ def manage(db,sym,t,p):
     orig=D(t['original'])
     risk=s*(e-orig)
     require(0<risk and m>0 and s*(m-sl)>0)
-    raised=trail(s,e,orig,sl,m,D(t['atr']),D(t['tick']))
+    be,tp1,tp2=phase.levels(t.get("phase","legacy"))
+    raised=trail(s,e,orig,sl,m,D(t['atr']),D(t['tick']),be)
     if raised!=sl:
         require(s*(m-raised)>0)
         t['sl']=str(raised)
@@ -123,9 +125,9 @@ def manage(db,sym,t,p):
     if not t.get('notified'):
         t['notified']=True
         save(db,sym,t)
-        record(db,'protected',strategy=t.get('strategy','legacy'),symbol=sym,side=s,entry=e,qty=qty,stop=sl,tp1=e+s*risk*D('1.5'),tp2=e+s*risk*2)
+        record(db,'protected',strategy=t.get('strategy','legacy'),symbol=sym,side=s,entry=e,qty=qty,stop=sl,phase=t.get('phase','legacy'),tp1=e+s*risk*tp1,tp2=e+s*risk*tp2)
     if t.get('blocked'):return False
-    for key,level in [('tp1',D('1.5')),('tp2',D(2))]:
+    for key,level in [('tp1',tp1),('tp2',tp2)]:
         if not t.get(key) and s*(m-e)>=risk*level:
             order(db,sym,t,key,D(t['part']),side='Sell' if s==1 else 'Buy',orderType='Market',reduceOnly=True)
             return False
@@ -172,7 +174,7 @@ def reconcile(db,write):
         return False
     return ps
 
-def enter(db,sym,end,setup,checked):
+def enter(db,sym,end,setup,checked,mode):
     s,sl,atr,mult,strategy=setup
     info,=public('instruments-info',symbol=sym)
     require(info['symbol']==sym and info['status']=='Trading' and info['contractType']=='LinearPerpetual' and info['settleCoin']=='USDT')
@@ -199,7 +201,7 @@ def enter(db,sym,end,setup,checked):
     require(part>=D(lot['minOrderQty']) and part*min(stop,limit)>=D(lot['minNotionalValue']) and q<=min(D(lot['maxOrderQty']),D(lot['maxMktOrderQty'])))
     require(sum(D(v) for p,v in book['a' if s==1 else 'b'] if s*(limit-D(p))>=0)>=2*q)
     require(0<=now()-end<100000 and now()<get(db,'@until'))
-    t=dict(strategy=strategy,id=sym+str(end),s=s,original=stop,sl=stop,initial=q,part=part,tick=px,atr=atr,start=now())
+    t=dict(phase=mode,strategy=strategy,id=sym+str(end),s=s,original=stop,sl=stop,initial=q,part=part,tick=px,atr=atr,start=now())
     if not panel.allowed(db) or not 0<=now()-checked<5000:return
     order(db,sym,t,'entry',q,side='Buy' if s==1 else 'Sell',orderType='Limit',price=format(limit,'f'),timeInForce='FOK',stopLoss=format(stop,'f'),slTriggerBy='MarkPrice',tpslMode='Full')
     time.sleep(1)
@@ -258,13 +260,13 @@ def scan(db,end,armed):
                         record(db,'signal',strategy=setup[4],symbol=sym,end=end,side=setup[0],stop=setup[1],atr=setup[2],volume=setup[3],oi=x['openInterest'],funding=x['fundingRate'])
                         if armed and 0<=now()-end<100000:
                             try:
-                                passed,reason,metrics=micro.check(sym,setup,end)
+                                passed,reason,metrics=phase.check(sym,setup,end)
                             except Exception as exc:
                                 passed,reason,metrics=False,'data_'+type(exc).__name__,dict(line=__import__('traceback').extract_tb(exc.__traceback__)[-2].lineno)
                             record(db,'filter',symbol=sym,strategy=setup[4],passed=passed,reason=reason,**metrics)
                             if passed:
                                 with panel.mutex:
-                                    if panel.allowed(db):enter(db,sym,end,setup,metrics['checked_ms'])
+                                    if panel.allowed(db):enter(db,sym,end,setup,metrics['checked_ms'],metrics['phase'])
                 time.sleep(max(0,.4-(time.monotonic()-start)))
     finally:
         skipped=[n for n in names if n not in checked]
@@ -337,6 +339,7 @@ def main():
         save(db,"@panel",False)
         if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
             threading.Thread(target=panel.poll,args=(root/'eva.db',armed),daemon=True).start()
+    if armed:threading.Thread(target=phase.probe,daemon=True).start()
     if armed:threading.Thread(target=micro.probe,daemon=True).start()
     log('start',mode='demo' if armed else 'public')
     last=None

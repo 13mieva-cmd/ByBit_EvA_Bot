@@ -34,9 +34,9 @@ def plan(s,entry,sl,step,price_step):
     if qty<=0 or qty*r+qty*(limit+stop)*D('.001')>D('20'):return
     return limit,stop,qty
 
-def trail(s,entry,original,current,price,atr,step):
+def trail(s,entry,original,current,price,atr,step,be=D(1)):
     risk=s*(entry-original)
-    if risk<=0 or s*(price-entry)<risk:return current
+    if risk<=0 or s*(price-entry)<risk*be:return current
     target=s*entry+entry*D('.0025')
     if s*(price-entry)>=3*risk:
         target=max(target,s*price-max(atr*D('1.5'),risk/2))

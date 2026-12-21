@@ -147,7 +147,7 @@ def poll(path,armed):
             for rid,data in db.execute("select rowid,data from journal where event='protected' and rowid>? order by rowid limit 5",(get(db,'@sent',0),)).fetchall():
                 save(db,'@sent',rid)
                 x=json.loads(data)
-                call('sendMessage',dict(chat_id=chat,text=f"DEMO {x.get('strategy','legacy')} {x['symbol']} {'LONG' if x['side']==1 else 'SHORT'} · {x['qty']} @ {x['entry']} · SL {x['stop']} · TP1 {x['tp1']} · TP2 {x['tp2']}"))
+                call('sendMessage',dict(chat_id=chat,text=f"DEMO {x.get('strategy','legacy')} · {x.get('phase','legacy')} · {x['symbol']} {'LONG' if x['side']==1 else 'SHORT'} · {x['qty']} @ {x['entry']} · SL {x['stop']} · TP1 {x['tp1']} · TP2 {x['tp2']}"))
             delay=2
             time.sleep(.5)
         except Exception as exc:
