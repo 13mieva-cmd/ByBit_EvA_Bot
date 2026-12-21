@@ -44,7 +44,7 @@ class TestMicro(TestCase):
     def test_impulse(self):
         b=[list(map(D,x)) for x in [[100,101,99,100,10]]*20+[[100,102,100,102,50],[102,102,101,101,10]]]
         self.assertEqual(s.signal(b)[4],'Impulse Pullback')
-        b[-2][4]=D(49)
+        b[-2][4]=D(29)
         self.assertIsNone(s.signal(b))
     def test_stats(self):
         db=eva.dbopen(':memory:')

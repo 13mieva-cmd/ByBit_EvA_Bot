@@ -126,11 +126,11 @@ def check(sym,setup,end):
         liq=sum(v for ts,n,k,v in events if n==sym and k!=side and 0<=t-ts<=300000)
     metrics=dict(aggression=a,spot=b,tps=round(rate,2),oi_change=delta,funding=funding,
                  liquidated=liq if online else None,wall=wall,checked_ms=t)
-    if a<D('.75') or b<D('.5') or value<1000:return False,'tape',metrics
+    if a<D('.65') or b<D('.5') or value<1000:return False,'tape',metrics
     # OI expansion or forced covering. Missing WS never earns credit.
     points=60+10*(rate>=1.5)+10*(delta>=D('.001'))+10*(online and liq>=1000)+5*(b>=D('.6'))+5*(s*funding<=0)-15*wall
     metrics['score']=points
-    return points>=75,'pass' if points>=75 else 'score',metrics
+    return points>=65,'pass' if points>=65 else 'score',metrics
 
 def probe():
     # One read-only integration check, independent of order management.

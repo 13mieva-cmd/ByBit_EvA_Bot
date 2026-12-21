@@ -10,16 +10,19 @@ def frames(*states):
 class Trends(unittest.TestCase):
     def test_direction(self):
         for side in (-1,1):
-            self.assertEqual(p.classify(side,'Impulse Pullback',frames(side,side*2,side*2)),('strong',75))
-            self.assertEqual(p.classify(side,'Impulse Pullback',frames(0,side,side)),('moderate',80))
+            self.assertEqual(p.classify(side,'Impulse Pullback',frames(side,side*2,side*2)),('strong',65))
+            self.assertEqual(p.classify(side,'Impulse Pullback',frames(0,side,side)),('moderate',70))
             for i in range(3):
                 f=frames(side,side,side)
                 f[i]['state']=-side
                 self.assertIsNone(p.classify(side,'Impulse Pullback',f)[1])
     def test_range(self):
-        self.assertEqual(p.classify(1,'Squeeze LONG',frames(0,0,0)),('range',85))
+        self.assertEqual(p.classify(1,'Squeeze LONG',frames(0,0,0)),('range',75))
         self.assertIsNone(p.classify(1,'Impulse Pullback',frames(0,0,0))[1])
-        self.assertIsNone(p.classify(1,'Squeeze LONG',frames(None,2,2))[1])
+        self.assertEqual(p.classify(1,'Squeeze LONG',frames(None,2,2))[1],75)
+        f=frames(None,2,2)
+        f[0].update(adx=35,minus=44,plus=10)
+        self.assertIsNone(p.classify(1,'Squeeze LONG',f)[1])
     def test_reversal(self):
         f=frames(2,1,-1)
         decide=lambda:p.classify(-1,'Pump Reversal SHORT',f)[1]
@@ -27,7 +30,7 @@ class Trends(unittest.TestCase):
         f[2]['breakdown']=True
         self.assertIsNone(decide())
         f[1]['breakdown']=True
-        self.assertEqual(decide(),90)
+        self.assertEqual(decide(),80)
     def test_price(self):
         for s in (1,-1):
             for mode in ('strong','moderate','range','reversal','legacy'):
@@ -51,9 +54,9 @@ class Trends(unittest.TestCase):
                 self.assertRaises(RuntimeError,p.frame,'ABC',end,240)
     def test_gate(self):
         with patch.object(p,'context',return_value=frames(0,0,0)),patch.object(p.micro,'check') as check:
-            for n in (84,85):
+            for n in (74,75):
                 check.return_value=True,'pass',dict(score=n)
-                self.assertEqual(p.check('ABC',(1,0,0,0,'Squeeze LONG'),0)[0],n==85)
+                self.assertEqual(p.check('ABC',(1,0,0,0,'Squeeze LONG'),0)[0],n==75)
         with patch.object(p,'context',return_value=frames(-2,2,2)),patch.object(p.micro,'check') as check:
             self.assertFalse(p.check('ABC',(1,0,0,0,'Squeeze LONG'),0)[0])
             check.assert_not_called()

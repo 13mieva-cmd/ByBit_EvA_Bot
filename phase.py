@@ -60,19 +60,23 @@ def frame(sym,end,minutes):
                 structure=structure,breakdown=close[-1]<low(rows[-5:-1]) and minus>plus)
 
 def classify(s,name,frames):
-    h4,h1,m15=[x['state'] for x in frames]
+    conflicts=sum(x['state'] is None for x in frames)
+    if any(x['state'] is None and x.get('adx',0)>25 and
+           (x.get('plus',0)-x.get('minus',0))*s<0 for x in frames):
+        return 'strong_against',None
+    h4,h1,m15=[x['state'] or 0 for x in frames]
+    penalty=5*conflicts
     if name=='Pump Reversal SHORT':
-        if s==-1 and frames[2]['breakdown'] and None not in (h4,h1,m15) and m15<=0 and (
+        if s==-1 and frames[2]['breakdown'] and m15<=0 and (
                 (h4!=2 and h1!=2) or frames[1]['breakdown']):
-            return 'reversal',90
+            return 'reversal',80+penalty
         return 'no_breakdown',None
-    if None in (h4,h1,m15):return 'conflict',None
     if any(s*x<0 for x in (h4,h1,m15)):return 'against',None
     if name=='Impulse Pullback' and (not h1 or not m15):return 'no_trend',None
     if not h1 or not m15:
-        return ('range',85) if name=='Squeeze LONG' and s==1 else ('blocked',None)
-    if s*h1==2 and s*m15==2 and s*h4>0:return 'strong',75
-    return 'moderate',80
+        return ('range',75+penalty) if name=='Squeeze LONG' and s==1 else ('blocked',None)
+    if s*h1==2 and s*m15==2 and s*h4>0:return 'strong',65+penalty
+    return 'moderate',70+penalty
 
 def context(sym,end):
     from concurrent.futures import ThreadPoolExecutor
