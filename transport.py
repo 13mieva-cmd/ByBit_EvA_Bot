@@ -20,6 +20,8 @@ def request(host, path, data=None, headers=None):
     try:
         conn.request("GET" if data is None else "POST", path, data, headers or {})
         response = conn.getresponse()
+        if response.status!=200:
+            log('transport_status',service='telegram' if host=='api.telegram.org' else 'bybit',status=response.status)
         require(response.status == 200)
         return json.loads(response.read(8000000))
     finally:

@@ -91,7 +91,10 @@ def poll(path,armed):
     delay=2
     while True:
         try:
-            if not healthy:require(call('getWebhookInfo',{})['url']=='')
+            if not healthy:
+                if call('getWebhookInfo',{})['url']:
+                    log('telegram_webhook_present')
+                    raise RuntimeError()
             updates=call('getUpdates',dict(offset=get(db,'@offset',0),timeout=2,allowed_updates=['message']))
             healthy=time.monotonic()+20
             if delay==2 and not get(db,'@panel'):
@@ -115,7 +118,8 @@ def poll(path,armed):
                 call('sendMessage',dict(chat_id=chat,text=f"DEMO {x['symbol']} {'LONG' if x['side']==1 else 'SHORT'} · {x['qty']} @ {x['entry']} · SL {x['stop']} · TP1 {x['tp1']} · TP2 {x['tp2']}"))
             delay=2
             time.sleep(.5)
-        except Exception:
+        except Exception as exc:
+            log('telegram_error',error=type(exc).__name__,stack=[(f.name,f.lineno) for f in __import__('traceback').extract_tb(exc.__traceback__)[-4:]])
             healthy=0
             started=now()//1000
             save(db,'@enabled',False)

@@ -36,7 +36,10 @@ def capacity(n,equity,free):
     return n<MAX and min(D(1000),equity)>=110*(n+1) and free>=110
 
 def account():
-    require(api('account/info')['marginMode']=='ISOLATED_MARGIN')
+    mode=api('account/info')['marginMode']
+    if mode!='ISOLATED_MARGIN':
+        log('demo_margin_block',mode=mode if mode in ('REGULAR_MARGIN','PORTFOLIO_MARGIN') else 'unknown')
+        raise RuntimeError('margin')
     w,=api('account/wallet-balance',accountType='UNIFIED')['list']
     require(w['accountType']=='UNIFIED')
     return isolated_funds(w['coin'])
@@ -221,6 +224,8 @@ def scan(db,end,armed):
     record(db,'scan',bar=end,checked=ok,total=len(universe))
 
 def main():
+    for name in ('TELEGRAM_CHAT_ID','TELEGRAM_BOT_TOKEN','BYBIT_DEMO_API_KEY','BYBIT_DEMO_API_SECRET','BOT_PROFILE'):
+        os.environ[name]=os.getenv(name,'').strip()
     p=argparse.ArgumentParser()
     p.add_argument('--diagnose',action='store_true')
     p.add_argument('--report',action='store_true')
@@ -293,7 +298,7 @@ def main():
                 return
         except Exception as exc:
             save(db,'@status','Ошибка API или сверки')
-            log('cycle_blocked',error=type(exc).__name__,line=__import__('traceback').extract_tb(exc.__traceback__)[-1].lineno)
+            log('cycle_blocked',error=type(exc).__name__,stack=[(f.name,f.lineno) for f in __import__('traceback').extract_tb(exc.__traceback__)[-5:]])
             if args.once:raise SystemExit(1)
             time.sleep(10)
         time.sleep(6)
