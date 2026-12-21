@@ -210,14 +210,22 @@ def select_coins(tickers):
     return sorted(eligible.values(),key=lambda x:(-D(x['turnover24h']),x['symbol']))[:200]
 
 def candles(sym,end):
-    try:
-        raw=public('kline',symbol=sym,interval='5',end=end-1,limit=22)
-        require(len(raw)==22 and all(int(v[0])==end-(j+1)*BAR for j,v in enumerate(raw)))
-        bars=[list(map(D,v[1:6])) for v in raw[::-1]]
-        require(all(0<l<=min(o,c)<=max(o,c)<=h and v>=0 for o,h,l,c,v in bars))
-        return True,signal(bars)
-    except Exception:
-        return False,None
+    for attempt in range(2):
+        try:
+            return read_bars(sym,end)
+        except Exception as exc:
+            if attempt or not 0<=now()-end<90000:
+                log('candle_unavailable',symbol=sym,error=type(exc).__name__,line=__import__('traceback').extract_tb(exc.__traceback__)[-2].lineno)
+                return False,None
+            time.sleep(.25)
+
+def read_bars(sym,end):
+    raw=public('kline',symbol=sym,interval='5',end=end-1,limit=22)
+    require(len(raw)==22 and all(int(v[0])==end-(j+1)*BAR for j,v in enumerate(raw)))
+    bars=[list(map(D,v[1:6])) for v in raw[::-1]]
+    require(all(0<l<=min(o,c)<=max(o,c)<=h and v>=0 for o,h,l,c,v in bars))
+    return True,signal(bars)
+
 
 def scan(db,end,armed):
     from concurrent.futures import ThreadPoolExecutor

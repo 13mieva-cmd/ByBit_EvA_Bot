@@ -51,3 +51,9 @@ class TestMicro(TestCase):
         eva.record(db,'closed',strategy='Impulse Pullback',pnl='5')
         self.assertIn('5.00',panel.handle(db,'Статистика',False))
         db.close()
+    def test_retry_read(self):
+        raw=[[T-i*300000,100,101,99,100,10] for i in range(1,23)]
+        with patch.object(eva,'public',side_effect=[ConnectionResetError(),raw]),patch.object(eva,'now',return_value=T+10000),patch('time.sleep'):
+            self.assertEqual(eva.candles('ABCUSDT',T),(True,None))
+        with patch.object(eva,'public',return_value=raw[:-1]),patch.object(eva,'now',return_value=T+10000),patch('time.sleep'):
+            self.assertEqual(eva.candles('ABCUSDT',T),(False,None))
