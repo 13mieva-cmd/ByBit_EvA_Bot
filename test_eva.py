@@ -109,3 +109,17 @@ class T(unittest.TestCase):
         self.assertRaises(RuntimeError,e.initial_transfer,self.d,'b'*64)
         r.assert_not_called()
     self.assertEqual(e.get(self.d,'@key'),'a'*64)
+ def test_200(self):
+    a=[dict(symbol=f'X{i}USDT',turnover24h=str(10000000+i),fundingRate='0') for i in range(205)]
+    a+= [dict(symbol='NOUSDT',turnover24h='99999999',fundingRate=''),dict(symbol='NOUSDC',turnover24h='99999999',fundingRate='1')]
+    x=e.select_coins(a)
+    self.assertEqual((len(x),x[0]['symbol'],x[-1]['symbol']),(200,'X204USDT','X5USDT'))
+    self.assertFalse(e.select_coins([dict(symbol='LOWUSDT',turnover24h='9999999',fundingRate='0')]))
+    end=e.now()-5000
+    with patch.object(e,'public',return_value=a),patch.object(e,'candles',side_effect=lambda sym,t:(sym!='X7USDT',None)),patch.object(e.time,'sleep'),patch.object(e,'log'):
+        e.scan(self.d,end,False)
+    msg=p.handle(self.d,'Монеты',False)
+    self.assertIn('199 из 200',msg)
+    self.assertIn('Пропущены\nX7USDT',msg)
+    self.assertEqual(msg,p.handle(self.d,'/coins',False))
+    self.assertIn(['Монеты'],p.KEYS)

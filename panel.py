@@ -2,7 +2,7 @@ import os,time,sqlite3,json,io,csv,threading,secrets
 from transport import request,log,now,require,D
 from eva import get,save,positions,rows,account,reconcile,capacity,MAX
 
-KEYS=[['Статус','Статистика'],['Мои сделки','Бэктест'],['Подключить авто-торговлю','Отключить авто-торговлю'],['Я вышел','Сброс'],['Экспорт','Сигналы']]
+KEYS=[['Статус','Статистика'],['Мои сделки','Бэктест'],['Подключить авто-торговлю','Отключить авто-торговлю'],['Я вышел','Сброс'],['Экспорт','Сигналы'],['Монеты']]
 mutex=threading.RLock()
 healthy=0
 
@@ -30,6 +30,14 @@ def entries(db,event):
     return [json.loads(d) for d, in db.execute('select data from journal where event=? and ms>=? order by ms desc',(event,get(db,'@since',0)))]
 
 def handle(db,text,armed):
+    if text in ('Монеты','/coins'):
+        data=get(db,'@coins')
+        if not data:return 'Жду первого сканирования. Список обновляется каждые 5 минут.'
+        stamp=time.strftime('%d.%m %H:%M UTC',time.gmtime(data['end']/1000))
+        ok,miss=data['checked'],data['skipped']
+        title=f"Bybit · {stamp} · проверено {len(ok)} из {len(ok)+len(miss)}"
+        if now()-data['end']>400000:title+=' · данные устарели'
+        return title+'\nПо обороту за 24 ч от 10 млн USDT\n'+', '.join(ok)+('\nПропущены\n'+', '.join(miss) if miss else '')
     if 'live' in text.lower():return 'LIVE отсутствует. Только Bybit Demo.'
     if text in ('Отключить авто-торговлю','Пауза Demo','/pause'):
         save(db,'@enabled',False)
@@ -111,7 +119,11 @@ def poll(path,armed):
                     continue
                 try:reply=handle(db,text,armed)
                 except Exception:reply='Проверка Demo не пройдена. Проверь журнал.'
-                call('sendMessage',dict(chat_id=chat,text=reply,reply_markup=dict(keyboard=KEYS,resize_keyboard=True,is_persistent=True)))
+                while reply:
+                    cut=reply.rfind(', ',0,1900)+2 if len(reply)>1900 else len(reply)
+                    if cut<=1:cut=1900
+                    call('sendMessage',dict(chat_id=chat,text=reply[:cut],reply_markup=dict(keyboard=KEYS,resize_keyboard=True,is_persistent=True)))
+                    reply=reply[cut:]
             for rid,data in db.execute("select rowid,data from journal where event='protected' and rowid>? order by rowid limit 5",(get(db,'@sent',0),)).fetchall():
                 save(db,'@sent',rid)
                 x=json.loads(data)

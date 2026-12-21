@@ -203,36 +203,56 @@ def enter(db,sym,end,setup):
     time.sleep(1)
     reconcile(db,True)
 
+def select_coins(tickers):
+    eligible={x['symbol']:x for x in tickers if x['symbol'].endswith('USDT') and x.get('fundingRate') and D(x['turnover24h'])>=10000000}
+    return sorted(eligible.values(),key=lambda x:(-D(x['turnover24h']),x['symbol']))[:200]
+
+def candles(sym,end):
+    try:
+        raw=public('kline',symbol=sym,interval='5',end=end-1,limit=21)
+        require(len(raw)==21 and all(int(v[0])==end-(j+1)*BAR for j,v in enumerate(raw)))
+        bars=[list(map(D,v[1:6])) for v in raw[::-1]]
+        require(all(0<l<=min(o,c)<=max(o,c)<=h and v>=0 for o,h,l,c,v in bars))
+        return True,signal(bars)
+    except Exception:
+        return False,None
+
 def scan(db,end,armed):
-    tickers=public('tickers')
-    universe=sorted([x for x in tickers if x['symbol'].endswith('USDT') and x.get('fundingRate') and D(x['turnover24h'])>=10000000],key=lambda x:D(x['turnover24h']),reverse=True)[:60]
+    from concurrent.futures import ThreadPoolExecutor
+    import panel
+    universe=select_coins(public('tickers'))
     require(universe)
-    ok=0
+    names=[x['symbol'] for x in universe]
+    checked=[]
     last=now()
-    for x in universe:
-        if now()-end>=100000:break
-        if armed and now()-last>10000:
-            import panel
-            with panel.mutex:reconcile(db,True)
-            last=now()
-        sym=x['symbol']
-        try:
-            raw=public('kline',symbol=sym,interval='5',end=end-1,limit=21)
-            require(len(raw)==21 and all(int(v[0])==end-(j+1)*BAR for j,v in enumerate(raw)))
-            bars=[list(map(D,v[1:6])) for v in raw[::-1]]
-            require(all(0<l<=min(o,c)<=max(o,c)<=h and v>=0 for o,h,l,c,v in bars))
-            setup=signal(bars)
-            ok+=1
-        except Exception:
-            log('market_skip',symbol=sym)
-            continue
-        if setup and db.execute('insert or ignore into seen values(?,?)',(sym,end)).rowcount:
-            record(db,'signal',symbol=sym,end=end,side=setup[0],stop=setup[1],atr=setup[2],volume=setup[3],oi=x['openInterest'],funding=x['fundingRate'])
-            if armed:
-                import panel
-                with panel.mutex:
-                    if panel.allowed(db):enter(db,sym,end,setup)
-    record(db,'scan',bar=end,checked=ok,total=len(universe))
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for i in range(0,len(universe),4):
+                if not 0<=now()-end<100000:break
+                if armed and now()-last>8000:
+                    with panel.mutex:
+                        if reconcile(db,True) is False:armed=False
+                    last=now()
+                start=time.monotonic()
+                batch=universe[i:i+4]
+                tasks=[pool.submit(candles,x['symbol'],end) for x in batch]
+                for x,task in zip(batch,tasks):
+                    sym=x['symbol']
+                    valid,setup=task.result()
+                    if not valid:
+                        log('market_skip',symbol=sym)
+                        continue
+                    checked.append(sym)
+                    if setup and db.execute('insert or ignore into seen values(?,?)',(sym,end)).rowcount:
+                        record(db,'signal',symbol=sym,end=end,side=setup[0],stop=setup[1],atr=setup[2],volume=setup[3],oi=x['openInterest'],funding=x['fundingRate'])
+                        if armed and 0<=now()-end<100000:
+                            with panel.mutex:
+                                if panel.allowed(db):enter(db,sym,end,setup)
+                time.sleep(max(0,.4-(time.monotonic()-start)))
+    finally:
+        skipped=[n for n in names if n not in checked]
+        save(db,'@coins',dict(end=end,checked=checked,skipped=skipped))
+        record(db,'scan',bar=end,checked=len(checked),total=len(names),symbols=names,skipped=skipped)
 
 def initial_transfer(db,ident):
     # One transition for the original untraded installation only.
