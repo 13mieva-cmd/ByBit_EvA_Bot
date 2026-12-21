@@ -90,3 +90,22 @@ class T(unittest.TestCase):
  def test_portfolio_denied(self):
     with patch.object(e,'api',return_value={'marginMode':'PORTFOLIO_MARGIN'}):
         self.assertRaises(RuntimeError,e.account)
+ def test_transfer(self):
+    e.save(self.d,'@key','a'*64)
+    e.record(self.d,'signal',symbol='BTCUSDT')
+    with patch.object(e,'reconcile',return_value={}) as r,patch.object(e,'account',return_value=(1000,1000)):
+        e.initial_transfer(self.d,'b'*64)
+        self.assertEqual(r.call_count,2)
+        self.assertEqual(e.get(self.d,'@key'),'b'*64)
+        self.assertFalse(e.get(self.d,'@enabled'))
+        self.assertRaises(RuntimeError,e.initial_transfer,self.d,'c'*64)
+        self.assertEqual(len(p.entries(self.d,'signal')),1)
+ def test_block_transfer(self):
+    e.save(self.d,'@key','a'*64)
+    with patch.object(e,'reconcile',return_value=False):
+        self.assertRaises(RuntimeError,e.initial_transfer,self.d,'b'*64)
+    e.save(self.d,'ABC',dict(pending=True))
+    with patch.object(e,'reconcile') as r:
+        self.assertRaises(RuntimeError,e.initial_transfer,self.d,'b'*64)
+        r.assert_not_called()
+    self.assertEqual(e.get(self.d,'@key'),'a'*64)

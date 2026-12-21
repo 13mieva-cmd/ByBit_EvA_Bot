@@ -234,6 +234,25 @@ def scan(db,end,armed):
                     if panel.allowed(db):enter(db,sym,end,setup)
     record(db,'scan',bar=end,checked=ok,total=len(universe))
 
+def initial_transfer(db,ident):
+    # One transition for the original untraded installation only.
+    old=get(db,'@key')
+    require(isinstance(old,str) and len(old)==64 and old!=ident)
+    require(not get(db,'@enabled') and get(db,'@until') is None)
+    require(get(db,'@transfer_v1') is None)
+    require(not db.execute("select 1 from state where k not like '@%' limit 1").fetchone())
+    require(not db.execute("select 1 from journal where event not in ('scan','signal') limit 1").fetchone())
+    for _ in range(2):
+        require(reconcile(db,False)=={})
+        require(capacity(0,*account()))
+    with db:
+        db.execute("insert into state values('@transfer_v1','true')")
+        db.execute("update state set v=? where k='@key' and v=?",(json.dumps(ident),json.dumps(old)))
+        require(db.execute('select changes()').fetchone()[0]==1)
+        db.executemany('insert or replace into state values(?,?)',[('@enabled','false'),('@ready','false')])
+        db.execute("insert into journal values(?,'transfer','{}')",(now(),))
+    log('transfer_verified_paused',message='Demo transfer verified flat, paused')
+
 def main():
     for name in ('TELEGRAM_CHAT_ID','TELEGRAM_BOT_TOKEN','BYBIT_DEMO_API_KEY','BYBIT_DEMO_API_SECRET','BOT_PROFILE'):
         os.environ[name]=os.getenv(name,'').strip()
@@ -261,13 +280,19 @@ def main():
     if armed or args.diagnose:
         require(os.environ.get('BYBIT_DEMO_API_KEY') and os.environ.get('BYBIT_DEMO_API_SECRET'))
         ident=hashlib.sha256(os.environ['BYBIT_DEMO_API_KEY'].encode()).hexdigest()
-        require(get(db,'@key',ident)==ident)
+        if get(db,'@key',ident)!=ident:
+            require(not args.diagnose)
+            try:
+                initial_transfer(db,ident)
+            except Exception as exc:
+                log('transfer_blocked',error=type(exc).__name__,stack=[(f.name,f.lineno) for f in __import__('traceback').extract_tb(exc.__traceback__)[-4:]])
+                armed=False
         if args.diagnose:
             ps=reconcile(db,False)
             require(ps is not False and account()[0]>0)
             log('diagnostic_pass',flat=not ps)
             return
-        save(db,'@key',ident)
+        if armed:save(db,'@key',ident)
     import panel,threading
     if not args.once:
         save(db,'@enabled',False)
