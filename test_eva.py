@@ -72,3 +72,14 @@ class T(unittest.TestCase):
     with tempfile.TemporaryDirectory() as path,patch.dict(os.environ,EVA_DIR=path),patch('sys.argv',['eva.py','--once']),patch.object(e,'now',return_value=300010000),patch.object(e,'public',return_value=[dict(symbol='ABCUSDT',fundingRate='0',turnover24h='20000000')]),patch.object(e,'api') as api:
         e.main()
         api.assert_not_called()
+ def test_observe_only(self):
+    bars=[[str(300000000-i*300000),'100','101','99','100','10','1000'] for i in range(1,22)]
+    bars[0][1:6]=['101','102','100','101.9','25']
+    markets=[dict(symbol='ABCUSDT',fundingRate='0',turnover24h='20000000',openInterest='1200')]
+    with patch.object(e,'now',return_value=300010000),patch.object(e,'public',side_effect=[markets,bars,markets,bars]),patch.object(e,'enter') as enter:
+        for i in range(2):e.scan(self.d,300000000,False)
+        enter.assert_not_called()
+        self.assertEqual(len(p.entries(self.d,'signal')),1)
+ def test_account_block(self):
+    with patch.object(e,'api',return_value={'marginMode':'PORTFOLIO_MARGIN'}):
+        self.assertRaises(RuntimeError,e.account)

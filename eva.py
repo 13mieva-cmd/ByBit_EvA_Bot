@@ -297,7 +297,15 @@ def main():
                 if last is None:log('outside_window')
                 return
         except Exception as exc:
-            save(db,'@status','Ошибка API или сверки')
+            save(db,'@enabled',False)
+            save(db,'@ready',False)
+            save(db,'@status','Режим маржи не поддерживается' if str(exc)=='margin' else 'Ошибка API или сверки')
+            if armed and not args.once:
+                end=now()//BAR*BAR
+                if end!=last and 3000<=now()-end<100000:
+                    last=end
+                    try:scan(db,end,False)
+                    except Exception:log('public_unavailable')
             log('cycle_blocked',error=type(exc).__name__,stack=[(f.name,f.lineno) for f in __import__('traceback').extract_tb(exc.__traceback__)[-5:]])
             if args.once:raise SystemExit(1)
             time.sleep(10)
