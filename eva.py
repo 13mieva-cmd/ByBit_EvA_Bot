@@ -112,16 +112,42 @@ def manage(db,sym,t,p):
     risk=s*(e-orig)
     require(0<risk and m>0 and s*(m-sl)>0)
     be,tp1,tp2=phase.levels(t.get("phase","legacy"))
+    # Resolve an uncertain stop write against a fresh position snapshot.
+    if 'stop_request' in t:
+        requested=D(t['stop_request'])
+        if s*(sl-requested)>=0:
+            t['sl']=str(sl)
+            t.pop('stop_request')
+            save(db,sym,t)
+            record(db,'stop_recovered',symbol=sym,price=sl)
+        elif now()-t['stop_sent']<15000:
+            return False
+        else:
+            # Require a second read before calculating a fresh, tighter stop.
+            current,=rows('position/list',symbol=sym)
+            require(current['symbol']==sym and current['side']==p['side'] and
+                    D(current['size'])==qty and D(current['avgPrice'])==e and D(current['stopLoss'])==sl)
+            t['sl']=str(sl)
+            t.pop('stop_request')
+            save(db,sym,t)
+            record(db,'stop_unchanged',symbol=sym)
+            return False
     raised=trail(s,e,orig,sl,m,D(t['atr']),D(t['tick']),be)
     if raised!=sl:
         require(s*(m-raised)>0)
-        t['sl']=str(raised)
+        t.update(stop_request=str(raised),stop_sent=now())
         save(db,sym,t)
         api('position/trading-stop',True,category='linear',symbol=sym,positionIdx=0,tpslMode='Full',stopLoss=format(raised,'f'),slTriggerBy='MarkPrice')
         check,=rows('position/list',symbol=sym)
-        require(D(check['stopLoss'])==raised)
+        require(check['symbol']==sym and check['side']==p['side'] and D(check['size'])==qty
+                and D(check['avgPrice'])==e and D(check['stopLoss'])==raised)
+        t['sl']=str(raised)
+        t.pop('stop_request')
+        save(db,sym,t)
         record(db,'stop',symbol=sym,price=raised)
-        return False
+        m=D(check['markPrice'])
+        require(m>0 and s*(m-raised)>0)
+        sl=raised
     if not t.get('notified'):
         t['notified']=True
         save(db,sym,t)
@@ -157,8 +183,12 @@ def reconcile(db,write):
                 safe=False
                 continue
             t['done']=True
-            save(db,sym,t)
-            record(db,'closed',strategy=t.get('strategy','legacy'),symbol=sym,side=t['s'],pnl=sum(D(x['closedPnl']) for x in exits),link=t['id'])
+            data=dict(strategy=t.get('strategy','legacy'),symbol=sym,side=t['s'],
+                      pnl=str(sum(D(x['closedPnl']) for x in exits)),link=t['id'])
+            with db:
+                db.execute('update state set v=? where k=?',(json.dumps(t,default=str),sym))
+                db.execute("insert into journal values(?,'closed',?)",(now(),json.dumps(data)))
+            log('closed',**data)
             continue
         if write:
             try:
@@ -168,11 +198,23 @@ def reconcile(db,write):
                 safe=False
         else:
             p=ps[sym]
+            if t.get('stop_request'):return False
             require(D(p['size'])==D(t['qty']) and D(p['stopLoss'])>0 and D(p['avgPrice'])==D(t['entry']) and p['side']==('Buy' if t['s']==1 else 'Sell'))
     if not safe or len(ps)>MAX:
         log('entries_blocked',positions=len(ps))
         return False
     return ps
+
+def risk_room(db,s):
+    # Never offset realized losses with profitable trades or a UI reset.
+    day=now()//86400000*86400000
+    lost=sum(max(D(0),-D(json.loads(x)['pnl'])) for x, in
+             db.execute("select data from journal where event='closed' and ms>=?",(day,)))
+    active=[json.loads(v) for v, in db.execute("select v from state where k not like '@%'")]
+    active=[x for x in active if not x.get('done')]
+    return (lost+20*(1+len(active))<=100 and
+            20*(1+sum(x['s']==s for x in active))<=60 and
+            not any(x.get('pending') or x.get('stop_request') for x in active))
 
 def enter(db,sym,end,setup,checked,mode):
     s,sl,atr,mult,strategy=setup
@@ -187,6 +229,7 @@ def enter(db,sym,end,setup,checked,mode):
     if ps is False or sym in ps or not capacity(len(ps),*account()):return
     import panel
     if not panel.allowed(db):return
+    if not risk_room(db,s):return log('entry_skip',reason='risk_budget')
     if not 0<=now()-checked<5000:return
     if flat_leverage(sym)!=10:
         api('position/set-leverage',True,category='linear',symbol=sym,buyLeverage='10',sellLeverage='10')
@@ -202,7 +245,7 @@ def enter(db,sym,end,setup,checked,mode):
     require(sum(D(v) for p,v in book['a' if s==1 else 'b'] if s*(limit-D(p))>=0)>=2*q)
     require(0<=now()-end<100000 and now()<get(db,'@until'))
     t=dict(phase=mode,strategy=strategy,id=sym+str(end),s=s,original=stop,sl=stop,initial=q,part=part,tick=px,atr=atr,start=now())
-    if not panel.allowed(db) or not 0<=now()-checked<5000:return
+    if not panel.allowed(db) or not risk_room(db,s) or not 0<=now()-checked<5000:return
     order(db,sym,t,'entry',q,side='Buy' if s==1 else 'Sell',orderType='Limit',price=format(limit,'f'),timeInForce='FOK',stopLoss=format(stop,'f'),slTriggerBy='MarkPrice',tpslMode='Full')
     time.sleep(1)
     reconcile(db,True)
@@ -352,7 +395,7 @@ def main():
                     save(db,'@health_min',now()//60000)
                 save(db,'@status',('Сверка блокирует входы' if ps is False else f'Открыто {len(ps)}/5')+time.strftime(' %H:%M UTC',time.gmtime()))
                 if ps is False:
-                    time.sleep(10)
+                    time.sleep(3)
                     continue
                 if not get(db,'@ready'):
                     require((not ps or get(db,"@until")) and account()[0]>0)
