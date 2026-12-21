@@ -1,4 +1,5 @@
 """EVA week — private traffic only to Bybit Demo."""
+import micro
 import argparse,fcntl,sqlite3,sys,pathlib
 from transport import api,rows,request,require,flat_leverage,now,log,isolated_funds,D,os,time,json,urlencode,hashlib
 from strategy import signal,plan,trail,tick
@@ -122,7 +123,7 @@ def manage(db,sym,t,p):
     if not t.get('notified'):
         t['notified']=True
         save(db,sym,t)
-        record(db,'protected',symbol=sym,side=s,entry=e,qty=qty,stop=sl,tp1=e+s*risk*D('1.5'),tp2=e+s*risk*2)
+        record(db,'protected',strategy=t.get('strategy','legacy'),symbol=sym,side=s,entry=e,qty=qty,stop=sl,tp1=e+s*risk*D('1.5'),tp2=e+s*risk*2)
     if t.get('blocked'):return False
     for key,level in [('tp1',D('1.5')),('tp2',D(2))]:
         if not t.get(key) and s*(m-e)>=risk*level:
@@ -155,7 +156,7 @@ def reconcile(db,write):
                 continue
             t['done']=True
             save(db,sym,t)
-            record(db,'closed',symbol=sym,side=t['s'],pnl=sum(D(x['closedPnl']) for x in exits),link=t['id'])
+            record(db,'closed',strategy=t.get('strategy','legacy'),symbol=sym,side=t['s'],pnl=sum(D(x['closedPnl']) for x in exits),link=t['id'])
             continue
         if write:
             try:
@@ -171,8 +172,8 @@ def reconcile(db,write):
         return False
     return ps
 
-def enter(db,sym,end,setup):
-    s,sl,atr,mult=setup
+def enter(db,sym,end,setup,checked):
+    s,sl,atr,mult,strategy=setup
     info,=public('instruments-info',symbol=sym)
     require(info['symbol']==sym and info['status']=='Trading' and info['contractType']=='LinearPerpetual' and info['settleCoin']=='USDT')
     lev=info['leverageFilter']
@@ -184,6 +185,7 @@ def enter(db,sym,end,setup):
     if ps is False or sym in ps or not capacity(len(ps),*account()):return
     import panel
     if not panel.allowed(db):return
+    if not 0<=now()-checked<5000:return
     if flat_leverage(sym)!=10:
         api('position/set-leverage',True,category='linear',symbol=sym,buyLeverage='10',sellLeverage='10')
         require(flat_leverage(sym)==10)
@@ -197,20 +199,20 @@ def enter(db,sym,end,setup):
     require(part>=D(lot['minOrderQty']) and part*min(stop,limit)>=D(lot['minNotionalValue']) and q<=min(D(lot['maxOrderQty']),D(lot['maxMktOrderQty'])))
     require(sum(D(v) for p,v in book['a' if s==1 else 'b'] if s*(limit-D(p))>=0)>=2*q)
     require(0<=now()-end<100000 and now()<get(db,'@until'))
-    t=dict(id=sym+str(end),s=s,original=stop,sl=stop,initial=q,part=part,tick=px,atr=atr,start=now())
-    if not panel.allowed(db):return
+    t=dict(strategy=strategy,id=sym+str(end),s=s,original=stop,sl=stop,initial=q,part=part,tick=px,atr=atr,start=now())
+    if not panel.allowed(db) or not 0<=now()-checked<5000:return
     order(db,sym,t,'entry',q,side='Buy' if s==1 else 'Sell',orderType='Limit',price=format(limit,'f'),timeInForce='FOK',stopLoss=format(stop,'f'),slTriggerBy='MarkPrice',tpslMode='Full')
     time.sleep(1)
     reconcile(db,True)
 
 def select_coins(tickers):
-    eligible={x['symbol']:x for x in tickers if x['symbol'].endswith('USDT') and x.get('fundingRate') and D(x['turnover24h'])>=10000000}
+    eligible={x['symbol']:x for x in tickers if x['symbol'].endswith('USDT') and x.get('fundingRate') and D(x['turnover24h'])>=15000000}
     return sorted(eligible.values(),key=lambda x:(-D(x['turnover24h']),x['symbol']))[:200]
 
 def candles(sym,end):
     try:
-        raw=public('kline',symbol=sym,interval='5',end=end-1,limit=21)
-        require(len(raw)==21 and all(int(v[0])==end-(j+1)*BAR for j,v in enumerate(raw)))
+        raw=public('kline',symbol=sym,interval='5',end=end-1,limit=22)
+        require(len(raw)==22 and all(int(v[0])==end-(j+1)*BAR for j,v in enumerate(raw)))
         bars=[list(map(D,v[1:6])) for v in raw[::-1]]
         require(all(0<l<=min(o,c)<=max(o,c)<=h and v>=0 for o,h,l,c,v in bars))
         return True,signal(bars)
@@ -223,6 +225,7 @@ def scan(db,end,armed):
     universe=select_coins(public('tickers'))
     require(universe)
     names=[x['symbol'] for x in universe]
+    if armed:micro.subscribe(names)
     checked=[]
     last=now()
     try:
@@ -244,10 +247,16 @@ def scan(db,end,armed):
                         continue
                     checked.append(sym)
                     if setup and db.execute('insert or ignore into seen values(?,?)',(sym,end)).rowcount:
-                        record(db,'signal',symbol=sym,end=end,side=setup[0],stop=setup[1],atr=setup[2],volume=setup[3],oi=x['openInterest'],funding=x['fundingRate'])
+                        record(db,'signal',strategy=setup[4],symbol=sym,end=end,side=setup[0],stop=setup[1],atr=setup[2],volume=setup[3],oi=x['openInterest'],funding=x['fundingRate'])
                         if armed and 0<=now()-end<100000:
-                            with panel.mutex:
-                                if panel.allowed(db):enter(db,sym,end,setup)
+                            try:
+                                passed,reason,metrics=micro.check(sym,setup,end)
+                            except Exception as exc:
+                                passed,reason,metrics=False,'data_'+type(exc).__name__,dict(line=__import__('traceback').extract_tb(exc.__traceback__)[-2].lineno)
+                            record(db,'filter',symbol=sym,strategy=setup[4],passed=passed,reason=reason,**metrics)
+                            if passed:
+                                with panel.mutex:
+                                    if panel.allowed(db):enter(db,sym,end,setup,metrics['checked_ms'])
                 time.sleep(max(0,.4-(time.monotonic()-start)))
     finally:
         skipped=[n for n in names if n not in checked]
@@ -320,12 +329,16 @@ def main():
         save(db,"@panel",False)
         if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
             threading.Thread(target=panel.poll,args=(root/'eva.db',armed),daemon=True).start()
+    if armed:threading.Thread(target=micro.probe,daemon=True).start()
     log('start',mode='demo' if armed else 'public')
     last=None
     while True:
         try:
             if armed:
                 with panel.mutex:ps=reconcile(db,True)
+                if now()//60000!=get(db,'@health_min'):
+                    log('eva2_health',positions=len(ps) if ps is not False else -1,enabled=panel.allowed(db),liquidations=micro.online)
+                    save(db,'@health_min',now()//60000)
                 save(db,'@status',('Сверка блокирует входы' if ps is False else f'Открыто {len(ps)}/5')+time.strftime(' %H:%M UTC',time.gmtime()))
                 if ps is False:
                     time.sleep(10)

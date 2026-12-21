@@ -20,10 +20,10 @@ class T(unittest.TestCase):
         self.assertIsNone(plan(s,D(100),D(100-3*s),D('.01'),D('.01')))
  def test_signals(self):
     b=[[D(x) for x in [100,101,99,100,10]] for _ in range(21)]
-    b[-1]=list(map(D,['101','102','100','101.9','25']))
+    b[-1]=list(map(D,['101','102','100','101.9','55']))
     self.assertEqual(signal(b)[0],1)
     b[-2][1]=D(107)
-    b[-1]=list(map(D,['101','102','97','98','25']))
+    b[-1]=list(map(D,['101','102','97','98','55']))
     self.assertEqual(signal(b)[0],-1)
  def test_trail(self):
     for s in [1,-1]:
@@ -73,8 +73,8 @@ class T(unittest.TestCase):
         e.main()
         api.assert_not_called()
  def test_observe_only(self):
-    bars=[[str(300000000-i*300000),'100','101','99','100','10','1000'] for i in range(1,22)]
-    bars[0][1:6]=['101','102','100','101.9','25']
+    bars=[[str(300000000-i*300000),'100','101','99','100','10','1000'] for i in range(1,23)]
+    bars[0][1:6]=['101','102','100','101.9','55']
     markets=[dict(symbol='ABCUSDT',fundingRate='0',turnover24h='20000000',openInterest='1200')]
     with patch.object(e,'now',return_value=300010000),patch.object(e,'public',side_effect=[markets,bars,markets,bars]),patch.object(e,'enter') as enter:
         for i in range(2):e.scan(self.d,300000000,False)
@@ -110,7 +110,7 @@ class T(unittest.TestCase):
         r.assert_not_called()
     self.assertEqual(e.get(self.d,'@key'),'a'*64)
  def test_200(self):
-    a=[dict(symbol=f'X{i}USDT',turnover24h=str(10000000+i),fundingRate='0') for i in range(205)]
+    a=[dict(symbol=f'X{i}USDT',turnover24h=str(15000000+i),fundingRate='0') for i in range(205)]
     a+= [dict(symbol='NOUSDT',turnover24h='99999999',fundingRate=''),dict(symbol='NOUSDC',turnover24h='99999999',fundingRate='1')]
     x=e.select_coins(a)
     self.assertEqual((len(x),x[0]['symbol'],x[-1]['symbol']),(200,'X204USDT','X5USDT'))

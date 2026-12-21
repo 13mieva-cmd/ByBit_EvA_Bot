@@ -37,7 +37,7 @@ def handle(db,text,armed):
         ok,miss=data['checked'],data['skipped']
         title=f"Bybit · {stamp} · проверено {len(ok)} из {len(ok)+len(miss)}"
         if now()-data['end']>400000:title+=' · данные устарели'
-        return title+'\nПо обороту за 24 ч от 10 млн USDT\n'+', '.join(ok)+('\nПропущены\n'+', '.join(miss) if miss else '')
+        return title+'\nПо обороту за 24 ч от 15 млн USDT\n'+', '.join(ok)+('\nПропущены\n'+', '.join(miss) if miss else '')
     if 'live' in text.lower():return 'LIVE отсутствует. Только Bybit Demo.'
     if text in ('Отключить авто-торговлю','Пауза Demo','/pause'):
         save(db,'@enabled',False)
@@ -70,7 +70,13 @@ def handle(db,text,armed):
         return 'Подтверждение недействительно.'
     if text=='Статистика':
         pnl=[D(x['pnl']) for x in entries(db,'closed')]
-        return f'DEMO · закрыто {len(pnl)} · прибыльных {sum(x>0 for x in pnl)} · закрытый PnL {sum(pnl):.3f} USDT. Funding отдельно не учтён.'
+        lines=[]
+        for name in ('Squeeze LONG','Pump Reversal SHORT','Impulse Pullback','legacy'):
+            def group(event):
+                return [x for x in entries(db,event) if x.get('strategy','legacy')==name]
+            done=group('closed')
+            lines.append(f"{name} · сигналов {len(group('signal'))} · прошли {sum(bool(x['passed']) for x in group('filter'))} · защищено {len(group('protected'))} · закрыто {len(done)} · PnL {sum(D(x['pnl']) for x in done):.2f}")
+        return '\n'.join(lines)+'\n'+f'DEMO · закрыто {len(pnl)} · прибыльных {sum(x>0 for x in pnl)} · закрытый PnL {sum(pnl):.3f} USDT. Funding отдельно не учтён.'
     if text in ('Бэктест','Сигналы'):
         sig=entries(db,'signal')
         return f'Фактические сигналы за период, без исторического бэктеста. LONG {sum(x["side"]==1 for x in sig)}, SHORT {sum(x["side"]==-1 for x in sig)}\n'+' '.join(x['symbol'] for x in sig[:10])
@@ -103,7 +109,11 @@ def poll(path,armed):
                 if call('getWebhookInfo',{})['url']:
                     log('telegram_webhook_present')
                     raise RuntimeError()
-            updates=call('getUpdates',dict(offset=get(db,'@offset',0),timeout=2,allowed_updates=['message']))
+            params=dict(offset=get(db,'@offset',0),timeout=2,allowed_updates=['message'])
+            try:updates=call('getUpdates',params)
+            except (TimeoutError,ConnectionError):
+                healthy=0
+                updates=call('getUpdates',params)
             healthy=time.monotonic()+20
             if delay==2 and not get(db,'@panel'):
                 log('telegram_poll_ok',message='EVA Telegram polling ready')
@@ -127,7 +137,7 @@ def poll(path,armed):
             for rid,data in db.execute("select rowid,data from journal where event='protected' and rowid>? order by rowid limit 5",(get(db,'@sent',0),)).fetchall():
                 save(db,'@sent',rid)
                 x=json.loads(data)
-                call('sendMessage',dict(chat_id=chat,text=f"DEMO {x['symbol']} {'LONG' if x['side']==1 else 'SHORT'} · {x['qty']} @ {x['entry']} · SL {x['stop']} · TP1 {x['tp1']} · TP2 {x['tp2']}"))
+                call('sendMessage',dict(chat_id=chat,text=f"DEMO {x.get('strategy','legacy')} {x['symbol']} {'LONG' if x['side']==1 else 'SHORT'} · {x['qty']} @ {x['entry']} · SL {x['stop']} · TP1 {x['tp1']} · TP2 {x['tp2']}"))
             delay=2
             time.sleep(.5)
         except Exception as exc:

@@ -11,10 +11,19 @@ def signal(b):
     avg=sum(x[4] for x in b[-21:-1])/20
     atr=sum(max(x[1],p[3])-min(x[2],p[3]) for p,x in zip(b[-15:-1],b[-14:]))/14
     if avg<=0 or atr<=0 or h<=l:return
-    if hi<lo*D('1.03') and hi<c<hi*D('1.01') and v>=2*avg and c>o and c-l>=(h-l)*D('.7'):
-        return 1,l-atr/5,atr,v/avg
-    if hi>b[-13][3]*D('1.05') and hi==max(x[1] for x in prev[-3:]) and c<min(x[2] for x in prev[-2:]) and c<o:
-        return -1,max(hi,h)+atr/5,atr,v/avg
+    if hi<lo*D('1.03') and hi<c<hi*D('1.01') and v>=5*avg and c>o and c-l>=(h-l)*D('.7'):
+        return 1,l-atr/5,atr,v/avg,"Squeeze LONG"
+    if v>=5*avg and hi>b[-13][3]*D('1.05') and hi==max(x[1] for x in prev[-3:]) and c<min(x[2] for x in prev[-2:]) and c<o:
+        return -1,max(hi,h)+atr/5,atr,v/avg,"Pump Reversal SHORT"
+    if len(b)>=22:
+        po,ph,pl,pc,pv=b[-2]
+        base=sum(row[4] for row in b[-22:-2])/20
+        span=ph-pl
+        if base>0 and pv>=5*base and span>0 and abs(pc-po)>=span*D(".65"):
+            s=1 if pc>po else -1
+            retreat=(ph-c if s==1 else c-pl)/span
+            if D(".25")<=retreat<=D(".55") and l>=pl and h<=ph:
+                return s,(pl if s==1 else ph)-s*atr/5,atr,pv/base,"Impulse Pullback"
 
 def plan(s,entry,sl,step,price_step):
     limit=tick(entry*(1+s*D('.0005')),price_step,s<0)
