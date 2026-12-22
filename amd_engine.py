@@ -23,7 +23,6 @@ from config import Config
 log = logging.getLogger("engine")
 
 BTC = "BTCUSDT"
-# notify(html_text, symbol_для_кнопки_закрытия_или_None)
 Notifier = Callable[[str, Optional[str]], Awaitable[None]]
 
 
@@ -130,14 +129,13 @@ class AMDEngine:
             log.error("Фоновая задача упала", exc_info=task.exception())
 
     async def drain(self, timeout: float = 15.0) -> None:
-        """Дождаться начатых входов и расчёта PnL перед остановкой процесса."""
         if self._tasks:
             await asyncio.wait(set(self._tasks), timeout=timeout)
 
     async def _say(self, text: str, symbol: Optional[str] = None) -> None:
         try:
             await self.notify(text, symbol)
-        except Exception as exc:  # сбой Telegram не должен ломать торговлю
+        except Exception as exc:
             log.warning("Уведомление не отправлено: %s", exc)
 
     def _save(self) -> None:
@@ -177,7 +175,6 @@ class AMDEngine:
 
     @property
     def symbols(self) -> list[str]:
-        """Всё, на что нужна подписка: топ, открытые позиции и BTC."""
         return sorted(set(self.watchlist) | set(self.positions) | {BTC})
 
     def topics(self) -> list[str]:
@@ -197,7 +194,6 @@ class AMDEngine:
         await self._load_history(missing)
 
     async def resync(self) -> None:
-        """После переподключения: перечитать историю, незавершённые сетапы сбросить."""
         for state in self.states.values():
             if state.phase != Phase.IN_POSITION:
                 state.reset()
@@ -245,9 +241,9 @@ class AMDEngine:
             return
         buffer = state.c5 if interval == "5" else state.c15
         if buffer and candle.start <= buffer[-1].start:
-            return  # повтор
+            return
         if buffer and candle.start - buffer[-1].start > INTERVAL_MS[interval]:
-            buffer.clear()  # разрыв в данных: старая история непригодна
+            buffer.clear()
             if state.phase != Phase.IN_POSITION:
                 state.reset()
             self._spawn(self._load_history([symbol]))
@@ -265,11 +261,11 @@ class AMDEngine:
     def _process_15m(self, state: SymbolState, candle: Candle) -> None:
         step = INTERVAL_MS["15"]
         closed_at = candle.start + step
-        if state.phase == Phase.RANGE_LOCKED:
-            if closed_at - state.locked_at > self.cfg.range_ttl_candles * step:
+        # Не трогаем диапазон, если он уже зафиксирован или идёт фаза выноса
+        if state.phase in (Phase.RANGE_LOCKED, Phase.SWEEP_DETECTED):
+            if state.phase == Phase.RANGE_LOCKED and closed_at - state.locked_at > self.cfg.range_ttl_candles * step:
                 state.reset()
-            else:
-                return
+            return
         if state.phase != Phase.SEARCH_RANGE or closed_at < state.blocked_until:
             return
         window = list(state.c15)[-self.cfg.range_lookback:]
@@ -277,7 +273,8 @@ class AMDEngine:
             return
         high = max(c.high for c in window)
         low = min(c.low for c in window)
-        if low <= 0 or not self.cfg.range_min_pct <= (high - low) / low <= self.cfg.range_max_pct:
+        min_pct = max(self.cfg.range_min_pct, 0.010)  # минимум 1.0% ширины боковика
+        if low <= 0 or not min_pct <= (high - low) / low <= self.cfg.range_max_pct:
             return
         state.phase = Phase.RANGE_LOCKED
         state.range_high, state.range_low, state.locked_at = high, low, closed_at
@@ -322,7 +319,14 @@ class AMDEngine:
             self._abort_setup(state, candle, "пробой слишком глубокий (истинный тренд)")
             return
 
-        if state.range_low < candle.close < state.range_high:
+        # Требуем глубокий возврат в диапазон (минимум 20% ширины боковика) + разворотное тело свечи
+        deep_return = (
+            candle.close <= state.range_high - state.width * 0.20 and candle.close < candle.open
+            if short
+            else candle.close >= state.range_low + state.width * 0.20 and candle.close > candle.open
+        )
+
+        if deep_return and state.range_low < candle.close < state.range_high:
             signal = Signal(
                 symbol=state.symbol,
                 side=state.side,
@@ -334,14 +338,14 @@ class AMDEngine:
                 closed_ms=candle.start + INTERVAL_MS["5"],
             )
             state.reset()
-            state.blocked_until = signal.closed_ms
+            state.blocked_until = signal.closed_ms + max(self.cfg.reset_pause_candles, 3) * INTERVAL_MS["15"]
             if first_break:
                 await self._say(self._sweep_text(signal.symbol, signal.side, signal.extreme))
             self._spawn(self._enter(signal))
             return
 
         if state.sweep_count >= self.cfg.sweep_timeout_candles:
-            self._abort_setup(state, candle, "нет возврата в диапазон")
+            self._abort_setup(state, candle, "нет подтверждённого возврата в диапазон")
             return
 
         if first_break:
@@ -351,10 +355,10 @@ class AMDEngine:
         log.info("%s сброс: %s", state.symbol, reason)
         state.reset()
         closed_at = candle.start + INTERVAL_MS["5"]
-        state.blocked_until = closed_at + self.cfg.reset_pause_candles * INTERVAL_MS["15"]
+        pause_candles = max(self.cfg.reset_pause_candles, 3)  # минимум 45 минут паузы после сброса
+        state.blocked_until = closed_at + pause_candles * INTERVAL_MS["15"]
 
     def _volume_ratio(self, state: SymbolState) -> float:
-        """Объём последней свечи к среднему за N предыдущих."""
         candles = list(state.c5)
         previous = candles[-self.cfg.volume_lookback - 1:-1]
         if len(previous) < self.cfg.volume_lookback:
@@ -378,8 +382,7 @@ class AMDEngine:
             return None
         return (state.last_price - base.close) / base.close
 
-    def _block_reason(self, signal: Signal, ticker: dict) -> str:
-        """Пустая строка — вход разрешён по BTC, фандингу и спреду."""
+    def _block_reason(self, signal: Signal, ticker: dict, tick_size: float) -> str:
         long = signal.side == "Buy"
         if signal.symbol != BTC:
             change = self._btc_change_15m()
@@ -399,7 +402,9 @@ class AMDEngine:
         bid, ask = ticker["bid"], ticker["ask"]
         if bid <= 0 or ask <= 0:
             return "пустой стакан"
-        if (ask - bid) / bid > self.cfg.max_spread_pct:
+        # Учитываем минимальный шаг цены (tick_size) для дешевых монет вроде ADA/PEPE
+        max_spread = max(bid * self.cfg.max_spread_pct, tick_size * 2.5)
+        if (ask - bid) > max_spread:
             return f"спред {(ask - bid) / bid:.3%}"
         return ""
 
@@ -452,7 +457,7 @@ class AMDEngine:
         margin = cfg.trade_margin_usdt * (1.0 if signal.grade == "A" else 0.5)
 
         ticker = await self.client.ticker(symbol)
-        reason = self._block_reason(signal, ticker)
+        reason = self._block_reason(signal, ticker, float(instrument.tick_size))
         if reason:
             return skip(reason)
 
@@ -460,10 +465,13 @@ class AMDEngine:
         if not signal.range_low < price < signal.range_high:
             return skip("цена уже вне диапазона")
 
-        # SL округляется от входа, TP — в сторону входа
-        buffer = -cfg.sl_buffer_pct if long else cfg.sl_buffer_pct
-        sl = instrument.price(signal.extreme * (1 + buffer), up=not long)
+        # Динамический буфер стопа: защита от повторного ретеста пика выноса
+        range_width = signal.range_high - signal.range_low
+        dyn_buffer = max(signal.extreme * cfg.sl_buffer_pct, signal.extreme * 0.004, range_width * 0.25)
+        raw_sl = signal.extreme - dyn_buffer if long else signal.extreme + dyn_buffer
+        sl = instrument.price(raw_sl, up=not long)
         tp = instrument.price(signal.range_high if long else signal.range_low, up=not long)
+
         fee = price * cfg.taker_fee_roundtrip
         reward = (float(tp) - price if long else price - float(tp)) - fee
         risk = (price - float(sl) if long else float(sl) - price) + fee
@@ -553,7 +561,7 @@ class AMDEngine:
             target = position.entry * (1 + direction * self.cfg.be_offset_pct)
             stop = instrument.price(target, up=direction > 0)
             if (price - float(stop)) * direction <= 0:
-                return  # стоп оказался бы по ту сторону цены
+                return
             await self.client.set_trading_stop(symbol, sl=stop)
             position.sl, position.be_done = float(stop), True
             self._save()
@@ -567,7 +575,6 @@ class AMDEngine:
     # ---------- синхронизация позиций ----------
 
     async def on_position(self, raw: dict) -> None:
-        """Событие приватного WebSocket (один элемент data топика position)."""
         if raw.get("category", "linear") != "linear":
             return
         update = self.client.parse_position(raw)
@@ -575,7 +582,7 @@ class AMDEngine:
         if position is None:
             return
         if float(update["size"]) <= 0:
-            self._spawn(self.reconcile())  # подтверждаем закрытие через REST
+            self._spawn(self.reconcile())
             return
         position.size = update["size"]
         position.sl = update["sl"] or position.sl
@@ -584,7 +591,6 @@ class AMDEngine:
         position.upnl = update["upnl"]
 
     async def reconcile(self) -> None:
-        """Сверка с биржей. Вызывать периодически из EVA-treiding.py."""
         async with self._trade_lock:
             exchange = {p["symbol"]: p for p in await self.client.positions()}
             closed = []
@@ -678,7 +684,6 @@ class AMDEngine:
         self.day = DayStats(
             day=today,
             start_equity=equity,
-            # серия стопов сбрасывается только кнопкой «Старт»
             loss_streak=self.day.loss_streak if streak_halt else 0,
             halted="streak" if streak_halt else "",
         )
@@ -753,8 +758,7 @@ class AMDEngine:
         return True
 
     async def panic_close(self) -> tuple[int, list[str]]:
-        """Пауза и закрытие всех USDT-позиций. Возвращает (отправлено, ошибки)."""
-        self.pause()  # до захвата lock, чтобы начатый вход отменился
+        self.pause()
         sent, errors = 0, []
         async with self._trade_lock:
             for p in await self.client.positions():
