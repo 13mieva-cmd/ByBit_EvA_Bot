@@ -192,7 +192,6 @@ class BybitClient:
                     item.get("status") != "Trading"
                     or item.get("quoteCoin") != "USDT"
                     or item.get("contractType") != "LinearPerpetual"
-                    # акции и сырьё: другие часы, нужно соглашение, BTC-фильтр к ним неприменим
                     or item.get("symbolType") in ("stock", "commodity", "xstocks")
                 ):
                     continue
@@ -217,10 +216,15 @@ class BybitClient:
     async def top_symbols(self, count: int) -> list[str]:
         await self.load_instruments()
         result = await self._request("GET", "/v5/market/tickers", {"category": "linear"}, auth=False)
+        non_crypto = {"TQQQ", "SQQQ", "SPY", "QQQ", "NVDA", "TSLA", "AAPL", "MSTR", "COIN"}
         ranked = []
         for item in result.get("list", []):
             instrument = self.instruments.get(item.get("symbol", ""))
-            if instrument is None or instrument.base_coin in self.cfg.excluded_coins:
+            if (
+                instrument is None
+                or instrument.base_coin in self.cfg.excluded_coins
+                or instrument.base_coin in non_crypto
+            ):
                 continue
             if instrument.max_leverage < self.cfg.leverage:
                 continue
@@ -283,8 +287,6 @@ class BybitClient:
             positions = await self.positions()
             if any(p["position_idx"] != 0 for p in positions):
                 raise RuntimeError("Есть позиции в Hedge Mode: закройте их и включите One-Way") from exc
-            # При открытых ордерах/позициях Bybit может отклонить смену; ордер с
-            # positionIdx=0 в Hedge Mode всё равно будет отклонён биржей.
             log.warning("switch-mode: %s", exc)
 
     async def set_leverage(self, symbol: str) -> None:
@@ -365,7 +367,7 @@ class BybitClient:
         try:
             await self._request("POST", "/v5/order/create", params)
         except BybitAPIError as exc:
-            if exc.code != 110072:  # дубликат orderLinkId: первый запрос уже принят
+            if exc.code != 110072:
                 raise
         return link_id
 
@@ -384,7 +386,7 @@ class BybitClient:
                 "orderLinkId": link_id,
             })
         except BybitAPIError as exc:
-            if exc.code not in (110072, 110017):  # дубликат / позиция уже закрыта
+            if exc.code not in (110072, 110017):
                 raise
 
     async def set_trading_stop(
