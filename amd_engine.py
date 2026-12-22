@@ -25,13 +25,11 @@ log = logging.getLogger("engine")
 BTC = "BTCUSDT"
 Notifier = Callable[[str, Optional[str]], Awaitable[None]]
 
-
 class Phase(str, Enum):
     SEARCH_RANGE = "SEARCH_RANGE"
     RANGE_LOCKED = "RANGE_LOCKED"
     SWEEP_DETECTED = "SWEEP_DETECTED"
     IN_POSITION = "IN_POSITION"
-
 
 @dataclass
 class SymbolState:
@@ -59,7 +57,6 @@ class SymbolState:
         self.locked_at = self.sweep_count = 0
         self.side = ""
 
-
 @dataclass
 class Position:
     symbol: str
@@ -74,7 +71,6 @@ class Position:
     mark: float = 0.0
     upnl: float = 0.0
 
-
 @dataclass
 class DayStats:
     day: str = ""
@@ -87,7 +83,6 @@ class DayStats:
     loss_streak: int = 0
     halted: str = ""   # "" | streak | drawdown
 
-
 @dataclass(frozen=True)
 class Signal:
     symbol: str
@@ -98,7 +93,6 @@ class Signal:
     extreme: float
     vol_ratio: float
     closed_ms: int
-
 
 class AMDEngine:
     def __init__(self, cfg: Config, client: BybitClient, notify: Notifier):
@@ -261,7 +255,6 @@ class AMDEngine:
     def _process_15m(self, state: SymbolState, candle: Candle) -> None:
         step = INTERVAL_MS["15"]
         closed_at = candle.start + step
-        # Не трогаем диапазон, если он уже зафиксирован или идёт фаза выноса
         if state.phase in (Phase.RANGE_LOCKED, Phase.SWEEP_DETECTED):
             if state.phase == Phase.RANGE_LOCKED and closed_at - state.locked_at > self.cfg.range_ttl_candles * step:
                 state.reset()
@@ -273,7 +266,7 @@ class AMDEngine:
             return
         high = max(c.high for c in window)
         low = min(c.low for c in window)
-        min_pct = max(self.cfg.range_min_pct, 0.010)  # минимум 1.0% ширины боковика
+        min_pct = max(self.cfg.range_min_pct, 0.010)
         if low <= 0 or not min_pct <= (high - low) / low <= self.cfg.range_max_pct:
             return
         state.phase = Phase.RANGE_LOCKED
@@ -319,11 +312,11 @@ class AMDEngine:
             self._abort_setup(state, candle, "пробой слишком глубокий (истинный тренд)")
             return
 
-        # Требуем глубокий возврат в диапазон (минимум 20% ширины боковика) + разворотное тело свечи
+        # Возврат в диапазон минимум на 10% ширины боковика + разворотная свеча
         deep_return = (
-            candle.close <= state.range_high - state.width * 0.20 and candle.close < candle.open
+            candle.close <= state.range_high - state.width * 0.10 and candle.close < candle.open
             if short
-            else candle.close >= state.range_low + state.width * 0.20 and candle.close > candle.open
+            else candle.close >= state.range_low + state.width * 0.10 and candle.close > candle.open
         )
 
         if deep_return and state.range_low < candle.close < state.range_high:
@@ -355,7 +348,7 @@ class AMDEngine:
         log.info("%s сброс: %s", state.symbol, reason)
         state.reset()
         closed_at = candle.start + INTERVAL_MS["5"]
-        pause_candles = max(self.cfg.reset_pause_candles, 3)  # минимум 45 минут паузы после сброса
+        pause_candles = max(self.cfg.reset_pause_candles, 3)
         state.blocked_until = closed_at + pause_candles * INTERVAL_MS["15"]
 
     def _volume_ratio(self, state: SymbolState) -> float:
@@ -402,7 +395,6 @@ class AMDEngine:
         bid, ask = ticker["bid"], ticker["ask"]
         if bid <= 0 or ask <= 0:
             return "пустой стакан"
-        # Учитываем минимальный шаг цены (tick_size) для дешевых монет вроде ADA/PEPE
         max_spread = max(bid * self.cfg.max_spread_pct, tick_size * 2.5)
         if (ask - bid) > max_spread:
             return f"спред {(ask - bid) / bid:.3%}"
@@ -465,9 +457,9 @@ class AMDEngine:
         if not signal.range_low < price < signal.range_high:
             return skip("цена уже вне диапазона")
 
-        # Динамический буфер стопа: защита от повторного ретеста пика выноса
+        # Динамический буфер стопа из SL_BUFFER_PCT (0.0025) или 15% ширины боковика
         range_width = signal.range_high - signal.range_low
-        dyn_buffer = max(signal.extreme * cfg.sl_buffer_pct, signal.extreme * 0.004, range_width * 0.25)
+        dyn_buffer = max(signal.extreme * cfg.sl_buffer_pct, range_width * 0.15)
         raw_sl = signal.extreme - dyn_buffer if long else signal.extreme + dyn_buffer
         sl = instrument.price(raw_sl, up=not long)
         tp = instrument.price(signal.range_high if long else signal.range_low, up=not long)
