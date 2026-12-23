@@ -87,15 +87,25 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         await self.engine._roll_day()
         self.engine.synced = True
 
-        for i in range(16, 0, -1):
-            await self.engine.on_kline(
-                SYM, "15", Candle(T0 - i * M15, 100, RANGE_HIGH, RANGE_LOW, 100.5, 10, True)
-            )
+        for candle in self.range_candles():
+            await self.engine.on_kline(SYM, "15", candle)
         self.state = self.engine.states[SYM]
         for i in range(23, 0, -1):
             self.engine.states[BTC].c5.append(Candle(T0 - i * M5, 100, 100, 100, 100, 1, True))
             self.state.c5.append(Candle(T0 - i * M5, 100, 100.5, 99.9, 100, 10, True))
         self.engine.states[BTC].last_price = 100
+
+    def range_candles(self, touches=True):
+        candles = []
+        for i in range(16, 0, -1):
+            start = T0 - i * M15
+            if i in ((16, 8) if touches else (16,)):
+                candles.append(Candle(start, 100.3, 100.9, RANGE_LOW, 100.4, 10, True))
+            elif i in ((12, 4) if touches else (12,)):
+                candles.append(Candle(start, 101.5, RANGE_HIGH, 101.1, 101.6, 10, True))
+            else:
+                candles.append(Candle(start, 100.6, 101.3, 100.3, 100.7, 10, True))
+        return candles
 
     async def candle(self, high, low, close, volume=50, index=0, open_=100.0):
         start = T0 + index * M5
@@ -120,18 +130,23 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
     async def test_long_grade_a(self):
         await self.long_sweep()
         side, qty, sl, tp = self.client.orders[0]
-        self.assertEqual((side, qty, tp), ("Buy", "9.9", None))
+        self.assertEqual((side, tp), ("Buy", None))
         self.assertEqual(sl, "99.14")
+        self.assertGreater(float(qty), 0)
+        self.assertLessEqual(self.engine.positions[SYM].risk_usdt, self.cfg.risk_usdt + 0.5)
         self.assertEqual(self.engine.positions[SYM].grade, "A")
         self.assertEqual(len(self.client.tp_orders), 2)
-        self.assertEqual(self.client.tp_orders[0][2:], ("4.9", "101.1"))
-        self.assertEqual(self.client.tp_orders[1][2:], ("5", "102.2"))
+        self.assertEqual(self.client.tp_orders[0][3], "101.1")
+        self.assertEqual(self.client.tp_orders[1][3], "102.2")
+        self.assertEqual(self.engine.journal.summary()["closed"], 0)
+        self.assertGreater(self.engine.positions[SYM].journal_id, 0)
 
     async def test_short(self):
         self.client.quote.update(bid=101.95, ask=101.96)
         await self.candle(102.6, 101.7, 101.9, open_=102.05)
         side, qty, sl, tp = self.client.orders[0]
-        self.assertEqual((side, qty, tp), ("Sell", "9.8", None))
+        self.assertEqual((side, tp), ("Sell", None))
+        self.assertGreater(float(qty), 0)
         self.assertEqual(self.client.tp_orders[0][3], "100.88")
         self.assertEqual(self.client.tp_orders[1][3], "99.8")
         self.assertGreater(float(sl), 102.6)
@@ -199,7 +214,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assert_skipped("спред")
 
     async def test_low_rr(self):
-        self.client.quote.update(bid=101.7, ask=101.71)
+        self.client.quote.update(bid=100.84, ask=100.85)
         await self.long_sweep()
         self.assert_skipped("R:R")
         self.assertIn("&lt;", self.messages[-1])
@@ -208,6 +223,27 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.client.open_list = [{"symbol": f"X{i}"} for i in range(3)]
         await self.long_sweep()
         self.assert_skipped("лимит")
+
+    async def test_same_side_limit(self):
+        self.client.open_list = [
+            {"symbol": "X1", "side": "Buy"},
+            {"symbol": "X2", "side": "Buy"},
+        ]
+        await self.long_sweep()
+        self.assert_skipped("односторонних")
+
+    async def test_midrange_entry_is_skipped(self):
+        self.client.quote.update(bid=101.2, ask=101.21)
+        await self.long_sweep()
+        self.assert_skipped("ушла от выноса")
+
+    async def test_range_needs_two_touches(self):
+        engine = self.engine
+        engine.states[SYM].c15.clear()
+        engine.states[SYM].reset()
+        for candle in self.range_candles(touches=False):
+            await engine.on_kline(SYM, "15", candle)
+        self.assertEqual(engine.states[SYM].phase, Phase.SEARCH_RANGE)
 
     async def test_pause(self):
         self.engine.pause()
@@ -235,6 +271,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.engine.day.halted, "streak")
         self.engine.resume()
         self.assertEqual(self.engine.day.halted, "")
+        self.assertEqual(self.engine.journal.summary()["closed"], 0)
 
     async def test_daily_drawdown(self):
         self.client.equity = 9_400.0

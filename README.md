@@ -15,7 +15,10 @@
 
 - `BYBIT_MODE=DEMO` или `MAINNET` (по умолчанию DEMO)
 - `AUTOSTART=false` чтобы стартовать на паузе
-- `STATE_DIR` для файла `amd_state.json`
+- `STATE_DIR` для `amd_state.json` и журнала `trades.db`
+- `RISK_USDT` — риск до стопа на одну сделку (по умолчанию 15)
+- `TRADE_MARGIN_USDT` — потолок маржи на сделку
+- `MAX_SAME_SIDE` — максимум позиций в одну сторону
 
 ```bash
 python3 -m venv .venv
@@ -33,3 +36,9 @@ python3 -m venv .venv
 - после исполнения TP1 стоп переносится в безубыток
 
 Доли задаются `TP1_FRACTION` и `TP1_PATH`.
+
+## Размер позиции и журнал
+
+Объём считается от `RISK_USDT` и расстояния до стопа. `TRADE_MARGIN_USDT` ограничивает маржу сверху.
+
+Каждая сделка пишется в `trades.db`: диапазон, глубина выноса, объём, R:R, вход, стоп, тейки, MAE/MFE, PnL и результат в R.

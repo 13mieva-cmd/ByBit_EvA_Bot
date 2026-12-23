@@ -189,7 +189,10 @@ class TelegramUI:
                 f"Сделок сегодня (UTC): {s['trades']}\n"
                 f"Побед / убытков / БУ: {s['wins']} / {s['losses']} / {s['breakeven']}\n"
                 f"Винрейт: {s['winrate']:.1f}%\n"
-                f"Дневной PnL (закрытые): <b>{s['pnl']:+.2f} USDT</b>"
+                f"Дневной PnL (закрытые): <b>{s['pnl']:+.2f} USDT</b>\n"
+                f"Журнал: {s['journal_closed']} сделок, "
+                f"PnL {s['journal_pnl']:+.2f} USDT, "
+                f"средний {s['journal_avg_r']:+.2f}R"
             )
 
         @router.message(F.text == BTN_REFRESH)

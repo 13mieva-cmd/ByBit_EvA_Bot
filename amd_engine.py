@@ -19,6 +19,7 @@ from typing import Awaitable, Callable, Optional
 
 from bybit_client import INTERVAL_MS, BybitClient, Candle
 from config import Config
+from journal import TradeJournal
 
 log = logging.getLogger("engine")
 
@@ -75,6 +76,16 @@ class Position:
     tp2_qty: str = ""
     tp1_done: bool = False
     init_size: str = ""
+    init_sl: float = 0.0
+    risk_usdt: float = 0.0
+    range_low: float = 0.0
+    range_high: float = 0.0
+    extreme: float = 0.0
+    vol_ratio: float = 0.0
+    rr: float = 0.0
+    mae_r: float = 0.0
+    mfe_r: float = 0.0
+    journal_id: int = 0
 
 @dataclass
 class DayStats:
@@ -115,6 +126,7 @@ class AMDEngine:
         self._be_retry_at: dict[str, int] = {}
         self._tasks: set[asyncio.Task] = set()
         self._state_file = os.path.join(cfg.state_dir, "amd_state.json")
+        self.journal = TradeJournal(cfg.state_dir)
 
     # ---------- служебное ----------
 
@@ -253,6 +265,7 @@ class AMDEngine:
 
         position = self.positions.get(symbol)
         if position:
+            self._update_excursions(position, candle.high, candle.low)
             self._check_breakeven(position, candle.close)
 
         if not candle.confirmed:
@@ -292,9 +305,25 @@ class AMDEngine:
         low = min(c.low for c in window)
         if low <= 0 or not self.cfg.range_min_pct <= (high - low) / low <= self.cfg.range_max_pct:
             return
+        if not self._range_is_valid(window, high, low):
+            return
+        if not low < candle.close < high:
+            return
         state.phase = Phase.RANGE_LOCKED
         state.range_high, state.range_low, state.locked_at = high, low, closed_at
         log.info("%s RANGE_LOCKED low=%s high=%s", state.symbol, low, high)
+
+    def _range_is_valid(self, window: list[Candle], high: float, low: float) -> bool:
+        width = high - low
+        if width <= 0:
+            return False
+        tol = width * self.cfg.range_touch_tol
+        high_touches = sum(1 for c in window if c.high >= high - tol)
+        low_touches = sum(1 for c in window if c.low <= low + tol)
+        if high_touches < self.cfg.range_min_touches or low_touches < self.cfg.range_min_touches:
+            return False
+        spanning = sum(1 for c in window if (c.high - c.low) >= width * 0.85)
+        return spanning <= len(window) * 0.35
 
     # ---------- 2. Manipulation и 3. Distribution ----------
 
@@ -463,13 +492,15 @@ class AMDEngine:
             return skip("позиция уже открыта")
         if len(exchange) >= cfg.max_open_positions:
             return skip("достигнут лимит позиций")
+        same_side = sum(1 for p in exchange if p.get("side") == signal.side)
+        if same_side >= cfg.max_same_side:
+            return skip("лимит односторонних позиций")
 
         instrument = self.client.instruments.get(symbol)
         if instrument is None:
             return skip("нет параметров инструмента")
         await self.client.set_leverage(symbol)
         available = (await self.client.wallet())["available"]
-        margin = cfg.trade_margin_usdt * (1.0 if signal.grade == "A" else 0.5)
 
         ticker = await self.client.ticker(symbol)
         reason = self._block_reason(signal, ticker, float(instrument.tick_size))
@@ -479,6 +510,10 @@ class AMDEngine:
         price = ticker["ask"] if long else ticker["bid"]
         if not signal.range_low < price < signal.range_high:
             return skip("цена уже вне диапазона")
+        width = signal.range_high - signal.range_low
+        progress = (price - signal.range_low) / width if long else (signal.range_high - price) / width
+        if progress > cfg.entry_zone:
+            return skip("цена уже ушла от выноса")
 
         # Буфер стопа: SL_BUFFER_PCT либо 15% ширины боковика
         range_width = signal.range_high - signal.range_low
@@ -498,7 +533,9 @@ class AMDEngine:
         if risk <= 0 or reward <= 0 or reward / risk < cfg.min_rr:
             return skip(f"R:R {reward / risk if risk > 0 else 0:.2f} < {cfg.min_rr}")
 
-        qty = instrument.qty(margin * cfg.leverage, price)
+        max_notional = min(cfg.trade_margin_usdt * cfg.leverage, available * cfg.leverage)
+        risk_notional = (cfg.risk_usdt / risk) * price
+        qty = instrument.qty(min(risk_notional, max_notional), price)
         if qty is None:
             return skip("объём ниже минимального")
         split = instrument.split_qty(qty, cfg.tp1_fraction)
@@ -510,7 +547,8 @@ class AMDEngine:
             or (not long and float(tp) < float(tp1) < price < float(sl))
         ):
             return skip("уровни TP1/TP2 некорректны после округления")
-        if available < margin * 1.05:
+        required_margin = float(qty) * price / cfg.leverage
+        if available < required_margin * 1.05:
             return skip(f"мало свободного баланса: {available:.2f}")
         if not self._can_trade():
             return skip("пауза во время проверки")
@@ -561,11 +599,18 @@ class AMDEngine:
             )
             return
 
+        fill = actual["entry"] or price
+        risk_usdt = abs(fill - float(sl)) * float(actual["size"])
+        sweep_depth = (
+            (signal.extreme - signal.range_high) / range_width
+            if not long
+            else (signal.range_low - signal.extreme) / range_width
+        )
         position = Position(
             symbol=symbol,
             side=signal.side,
             size=actual["size"],
-            entry=actual["entry"] or price,
+            entry=fill,
             sl=float(sl),
             tp=float(tp),
             grade=signal.grade,
@@ -575,7 +620,33 @@ class AMDEngine:
             tp1_qty=tp1_qty,
             tp2_qty=tp2_qty,
             init_size=actual["size"],
+            init_sl=float(sl),
+            risk_usdt=risk_usdt,
+            range_low=signal.range_low,
+            range_high=signal.range_high,
+            extreme=signal.extreme,
+            vol_ratio=signal.vol_ratio,
+            rr=reward / risk,
         )
+        position.journal_id = self.journal.open_trade({
+            "opened_ms": opened_ms,
+            "symbol": symbol,
+            "side": signal.side,
+            "grade": signal.grade,
+            "range_low": signal.range_low,
+            "range_high": signal.range_high,
+            "range_width_pct": range_width / signal.range_low * 100,
+            "extreme": signal.extreme,
+            "sweep_depth": sweep_depth,
+            "vol_ratio": signal.vol_ratio,
+            "entry": fill,
+            "sl": float(sl),
+            "tp1": float(tp1),
+            "tp2": float(tp),
+            "qty": float(actual["size"]),
+            "risk_usdt": risk_usdt,
+            "rr": reward / risk,
+        })
         self.positions[symbol] = position
         state = self.states.get(symbol)
         if state:
@@ -588,6 +659,7 @@ class AMDEngine:
             f"объём ×{signal.vol_ratio:.1f})\n"
             f"Вход: <code>{position.entry}</code>\n"
             f"Объём: {float(position.size) * position.entry:.2f} USDT ({position.size})\n"
+            f"Риск до стопа: {risk_usdt:.2f} USDT\n"
             f"SL: <code>{sl}</code>\n"
             f"TP1: <code>{tp1}</code> ({tp1_qty}) | TP2: <code>{tp}</code> ({tp2_qty})\n"
             f"R:R до TP2 (с комиссией): {reward / risk:.2f}",
@@ -608,6 +680,19 @@ class AMDEngine:
             return remaining <= float(position.tp2_qty) + 1e-12
         initial = float(position.init_size)
         return remaining <= initial * (1 - self.cfg.tp1_fraction) + 1e-12
+
+    def _update_excursions(self, position: Position, high: float, low: float) -> None:
+        stop = position.init_sl or position.sl
+        risk_dist = abs(position.entry - stop)
+        if risk_dist <= 0:
+            return
+        direction = 1 if position.side == "Buy" else -1
+        favorable = high if direction > 0 else low
+        adverse = low if direction > 0 else high
+        position.mfe_r = max(position.mfe_r, (favorable - position.entry) * direction / risk_dist)
+        position.mae_r = min(position.mae_r, (adverse - position.entry) * direction / risk_dist)
+        if position.journal_id:
+            self.journal.update_excursions(position.journal_id, position.mae_r, position.mfe_r)
 
     # ---------- безубыток ----------
 
@@ -662,6 +747,8 @@ class AMDEngine:
             position.tp = update["tp"]
         position.mark = update["mark"] or position.mark
         position.upnl = update["upnl"]
+        if position.mark:
+            self._update_excursions(position, position.mark, position.mark)
         if size_changed:
             self._spawn(self.reconcile())
 
@@ -783,17 +870,30 @@ class AMDEngine:
         tiny = float(position.size) * position.entry * 0.001
         if position.be_done and abs(pnl) <= tiny:
             self.day.breakeven += 1
-            icon = "⚪"
+            icon, reason = "⚪", "breakeven"
         elif pnl > 0:
             self.day.wins += 1
             self.day.loss_streak = 0
-            icon = "🟢"
+            icon, reason = "🟢", "win"
         else:
             self.day.losses += 1
             self.day.loss_streak += 1
-            icon = "🔴"
+            icon, reason = "🔴", "loss"
+        r_multiple = pnl / position.risk_usdt if position.risk_usdt > 0 else None
+        self.journal.close_trade(
+            position.journal_id,
+            closed_ms=self.client.now_ms(),
+            pnl=pnl,
+            r_multiple=r_multiple,
+            mae_r=position.mae_r,
+            mfe_r=position.mfe_r,
+            reason=reason,
+        )
         self._save()
-        await self._say(f"{icon} <b>{position.symbol}</b> закрыта. PnL: <b>{pnl:+.2f} USDT</b>")
+        r_text = f" | {r_multiple:+.2f}R" if r_multiple is not None else ""
+        await self._say(
+            f"{icon} <b>{position.symbol}</b> закрыта. PnL: <b>{pnl:+.2f} USDT</b>{r_text}"
+        )
 
         if self.day.loss_streak >= self.cfg.max_consecutive_losses and not self.day.halted:
             await self._halt("streak", f"{self.day.loss_streak} убыточных сделки подряд")
@@ -864,6 +964,7 @@ class AMDEngine:
         await self._roll_day()
         wallet = await self.client.wallet()
         decided = self.day.wins + self.day.losses
+        journal = self.journal.summary()
         return {
             **wallet,
             "trades": self.day.trades,
@@ -874,6 +975,9 @@ class AMDEngine:
             "pnl": self.day.pnl,
             "paused": self.paused,
             "halted": self.day.halted,
+            "journal_closed": journal["closed"],
+            "journal_pnl": journal["pnl"],
+            "journal_avg_r": journal["avg_r"],
         }
 
     async def close_position(self, symbol: str) -> bool:

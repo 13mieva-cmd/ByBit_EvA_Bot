@@ -54,7 +54,9 @@ class Config:
     # Лимиты и объём
     top_pairs_count: int
     max_open_positions: int
+    max_same_side: int
     trade_margin_usdt: float
+    risk_usdt: float
     leverage: int
     allow_grade_b: bool
     max_daily_loss_pct: float
@@ -64,7 +66,10 @@ class Config:
     range_lookback: int
     range_min_pct: float
     range_max_pct: float
+    range_min_touches: int
+    range_touch_tol: float
     range_ttl_candles: int
+    entry_zone: float
     sweep_max_depth: float
     sweep_timeout_candles: int
     volume_lookback: int
@@ -134,7 +139,9 @@ class Config:
             mode=mode,
             top_pairs_count=_int("TOP_PAIRS_COUNT", 30),
             max_open_positions=min(_int("MAX_OPEN_POSITIONS", 3), 3),
-            trade_margin_usdt=_float("TRADE_MARGIN_USDT", 100.0),
+            max_same_side=min(_int("MAX_SAME_SIDE", 2), 2),
+            trade_margin_usdt=_float("TRADE_MARGIN_USDT", 250.0),
+            risk_usdt=_float("RISK_USDT", 15.0),
             leverage=_int("LEVERAGE", 10),
             allow_grade_b=False,  # Grade B без всплеска объёма даёт слабые входы
             max_daily_loss_pct=_float("MAX_DAILY_LOSS_PCT", 5.0),
@@ -142,7 +149,10 @@ class Config:
             range_lookback=_int("RANGE_LOOKBACK", 16),
             range_min_pct=_float("RANGE_MIN_PCT", 1.0) / 100,
             range_max_pct=_float("RANGE_MAX_PCT", 2.5) / 100,
+            range_min_touches=_int("RANGE_MIN_TOUCHES", 2),
+            range_touch_tol=_float("RANGE_TOUCH_TOL", 0.12),
             range_ttl_candles=_int("RANGE_TTL_CANDLES", 16),
+            entry_zone=_float("ENTRY_ZONE", 0.45),
             sweep_max_depth=_float("SWEEP_MAX_DEPTH", 0.35),
             sweep_timeout_candles=_int("SWEEP_TIMEOUT_CANDLES", 4),
             volume_lookback=_int("VOLUME_LOOKBACK", 20),
@@ -178,10 +188,15 @@ class Config:
             (self.tg_admin_id > 0, "TELEGRAM_ADMIN_ID должен быть положительным числом"),
             (1 <= self.top_pairs_count <= 100, "TOP_PAIRS_COUNT: от 1 до 100"),
             (self.max_open_positions >= 1, "MAX_OPEN_POSITIONS: минимум 1"),
+            (1 <= self.max_same_side <= self.max_open_positions, "MAX_SAME_SIDE: от 1 до лимита позиций"),
             (self.trade_margin_usdt > 0, "TRADE_MARGIN_USDT должен быть больше 0"),
+            (self.risk_usdt > 0, "RISK_USDT должен быть больше 0"),
             (1 <= self.leverage <= 50, "LEVERAGE: от 1 до 50"),
             (0 < self.max_daily_loss_pct < 100, "MAX_DAILY_LOSS_PCT: от 0 до 100"),
             (0 < self.range_min_pct < self.range_max_pct, "Неверные границы ширины диапазона"),
+            (self.range_min_touches >= 2, "RANGE_MIN_TOUCHES: минимум 2"),
+            (0 < self.range_touch_tol < 0.5, "RANGE_TOUCH_TOL: от 0 до 0.5"),
+            (0 < self.entry_zone <= 0.5, "ENTRY_ZONE: от 0 до 0.5"),
             (self.range_lookback <= 60 and self.volume_lookback <= 50, "Слишком большой lookback"),
             (0 < self.be_trigger < 1, "BE_TRIGGER: от 0 до 1"),
             (0 < self.tp1_fraction < 1, "TP1_FRACTION: от 0 до 1"),
