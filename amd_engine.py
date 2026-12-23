@@ -109,6 +109,7 @@ class AMDEngine:
         self.positions: dict[str, Position] = {}
         self.day = DayStats()
         self.paused = not cfg.autostart
+        self.synced = False
         self._trade_lock = asyncio.Lock()
         self._be_inflight: set[str] = set()
         self._be_retry_at: dict[str, int] = {}
@@ -175,7 +176,20 @@ class AMDEngine:
     async def start(self) -> None:
         self._load()
         await self._roll_day()
-        await self.reconcile()
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, 6):
+            try:
+                await self.reconcile()
+                return
+            except Exception as exc:
+                last_exc = exc
+                log.warning("Стартовая сверка %s/5 не удалась: %s", attempt, exc)
+                await asyncio.sleep(min(2 * attempt, 8))
+        log.error("Стартовая сверка не удалась, новые входы закрыты до успешной сверки: %s", last_exc)
+        await self._say(
+            "⚠️ Стартовая сверка позиций не удалась: "
+            f"{html.escape(str(last_exc))[:400]}. Бот запущен, повтор будет автоматически."
+        )
 
     @property
     def symbols(self) -> list[str]:
@@ -412,7 +426,7 @@ class AMDEngine:
     # ---------- вход ----------
 
     def _can_trade(self) -> bool:
-        return not self.paused and not self.day.halted
+        return self.synced and not self.paused and not self.day.halted
 
     async def _enter(self, signal: Signal) -> None:
         if not self._can_trade() or (signal.grade == "B" and not self.cfg.allow_grade_b):
@@ -697,6 +711,7 @@ class AMDEngine:
             for symbol in self.positions:
                 self.states.setdefault(symbol, SymbolState(symbol)).phase = Phase.IN_POSITION
             self._save()
+            self.synced = True
 
         for position in closed:
             self._spawn(self._finalize(position))

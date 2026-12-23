@@ -123,7 +123,7 @@ class BybitClient:
         path: str,
         params: Optional[dict] = None,
         auth: bool = True,
-        retries: int = 3,
+        retries: int = 5,
     ) -> dict:
         params = params or {}
         last_error: Exception = RuntimeError("запрос не выполнен")
@@ -174,7 +174,8 @@ class BybitClient:
 
             if attempt < retries:
                 log.warning("Повтор %s %s (%s/%s): %s", method, path, attempt, retries, last_error)
-                await asyncio.sleep(0.5 * 2 ** (attempt - 1))
+                delay = 1.0 if getattr(last_error, "code", None) == 10016 else 0.5
+                await asyncio.sleep(delay * 2 ** (attempt - 1))
 
         raise last_error
 
@@ -293,7 +294,11 @@ class BybitClient:
                 ignore=(110025,),
             )
         except BybitAPIError as exc:
-            positions = await self.positions()
+            try:
+                positions = await self.positions()
+            except Exception as pos_exc:
+                log.warning("switch-mode: %s; позиции проверить не удалось: %s", exc, pos_exc)
+                return
             if any(p["position_idx"] != 0 for p in positions):
                 raise RuntimeError("Есть позиции в Hedge Mode: закройте их и включите One-Way") from exc
             log.warning("switch-mode: %s", exc)

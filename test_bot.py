@@ -85,6 +85,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.engine._load_history = no_history
         await self.engine.set_symbols([SYM])
         await self.engine._roll_day()
+        self.engine.synced = True
 
         for i in range(16, 0, -1):
             await self.engine.on_kline(
@@ -240,6 +241,19 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.client.equity = 9_400.0
         await self.long_sweep()
         self.assertEqual((self.engine.day.halted, self.client.orders), ("drawdown", []))
+
+    async def test_start_survives_position_list_error(self):
+        async def boom():
+            raise RuntimeError("Bybit /v5/position/list: [10016] Internal System Error.")
+
+        self.client.positions = boom
+        self.engine.synced = False
+        with patch("amd_engine.asyncio.sleep", return_value=None):
+            await self.engine.start()
+        self.assertFalse(self.engine.synced)
+        self.assertFalse(self.engine._can_trade())
+        await self.long_sweep()
+        self.assertEqual(self.client.orders, [])
 
 
 if __name__ == "__main__":
