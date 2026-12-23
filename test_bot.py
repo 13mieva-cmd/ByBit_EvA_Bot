@@ -136,10 +136,9 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.tp_orders[1][3], "99.8")
         self.assertGreater(float(sl), 102.6)
 
-    async def test_grade_b_half_size(self):
+    async def test_grade_b_is_skipped(self):
         await self.long_sweep(volume=10)
-        self.assertEqual(self.client.orders[0][1], "4.9")
-        self.assertEqual([order[2] for order in self.client.tp_orders], ["2.4", "2.5"])
+        self.assertEqual(self.client.orders, [])
 
     async def test_unconfirmed_fill_is_not_recorded(self):
         self.client.fill_positions = False
@@ -206,7 +205,7 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("&lt;", self.messages[-1])
 
     async def test_position_limit(self):
-        self.client.open_list = [{"symbol": f"X{i}"} for i in range(5)]
+        self.client.open_list = [{"symbol": f"X{i}"} for i in range(3)]
         await self.long_sweep()
         self.assert_skipped("лимит")
 
@@ -226,12 +225,12 @@ class EngineTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.client.stops[-1], expected)
             self.assertTrue(position.be_done)
 
-    async def test_three_losses_halt_until_start(self):
+    async def test_two_losses_halt_until_start(self):
         async def closed(symbol, start):
             return [{"closedPnl": "-7", "closedSize": "1"}]
 
         self.client.closed_pnl = closed
-        for _ in range(3):
+        for _ in range(2):
             await self.engine._finalize(Position(SYM, "Buy", "1", 100, 99, 102, "A", T0))
         self.assertEqual(self.engine.day.halted, "streak")
         self.engine.resume()
