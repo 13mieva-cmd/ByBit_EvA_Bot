@@ -12,7 +12,7 @@ import json
 import logging
 import os
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Awaitable, Callable, Optional
@@ -70,6 +70,11 @@ class Position:
     be_done: bool = False
     mark: float = 0.0
     upnl: float = 0.0
+    tp1: float = 0.0
+    tp1_qty: str = ""
+    tp2_qty: str = ""
+    tp1_done: bool = False
+    init_size: str = ""
 
 @dataclass
 class DayStats:
@@ -152,8 +157,13 @@ class AMDEngine:
             with open(self._state_file, encoding="utf-8") as fh:
                 data = json.load(fh)
             self.paused = bool(data["paused"])
-            self.day = DayStats(**data["day"])
-            self.positions = {p["symbol"]: Position(**p) for p in data["positions"]}
+            day_fields = {item.name for item in fields(DayStats)}
+            pos_fields = {item.name for item in fields(Position)}
+            self.day = DayStats(**{k: v for k, v in data["day"].items() if k in day_fields})
+            self.positions = {
+                p["symbol"]: Position(**{k: v for k, v in p.items() if k in pos_fields})
+                for p in data["positions"]
+            }
         except FileNotFoundError:
             return
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -266,8 +276,7 @@ class AMDEngine:
             return
         high = max(c.high for c in window)
         low = min(c.low for c in window)
-        min_pct = max(self.cfg.range_min_pct, 0.010)
-        if low <= 0 or not min_pct <= (high - low) / low <= self.cfg.range_max_pct:
+        if low <= 0 or not self.cfg.range_min_pct <= (high - low) / low <= self.cfg.range_max_pct:
             return
         state.phase = Phase.RANGE_LOCKED
         state.range_high, state.range_low, state.locked_at = high, low, closed_at
@@ -457,12 +466,17 @@ class AMDEngine:
         if not signal.range_low < price < signal.range_high:
             return skip("цена уже вне диапазона")
 
-        # Динамический буфер стопа из SL_BUFFER_PCT (0.0025) или 15% ширины боковика
+        # Буфер стопа: SL_BUFFER_PCT либо 15% ширины боковика
         range_width = signal.range_high - signal.range_low
         dyn_buffer = max(signal.extreme * cfg.sl_buffer_pct, range_width * 0.15)
         raw_sl = signal.extreme - dyn_buffer if long else signal.extreme + dyn_buffer
         sl = instrument.price(raw_sl, up=not long)
         tp = instrument.price(signal.range_high if long else signal.range_low, up=not long)
+        tp1 = instrument.price(
+            price + (float(tp) - price) * cfg.tp1_path if long
+            else price - (price - float(tp)) * cfg.tp1_path,
+            up=not long,
+        )
 
         fee = price * cfg.taker_fee_roundtrip
         reward = (float(tp) - price if long else price - float(tp)) - fee
@@ -473,13 +487,22 @@ class AMDEngine:
         qty = instrument.qty(margin * cfg.leverage, price)
         if qty is None:
             return skip("объём ниже минимального")
+        split = instrument.split_qty(qty, cfg.tp1_fraction)
+        if split is None:
+            return skip("объём слишком мал для тейка в 2 этапа")
+        tp1_qty, tp2_qty = split
+        if not (
+            (long and float(sl) < price < float(tp1) < float(tp))
+            or (not long and float(tp) < float(tp1) < price < float(sl))
+        ):
+            return skip("уровни TP1/TP2 некорректны после округления")
         if available < margin * 1.05:
             return skip(f"мало свободного баланса: {available:.2f}")
         if not self._can_trade():
             return skip("пауза во время проверки")
 
         opened_ms = self.client.now_ms()
-        await self.client.market_order(symbol, signal.side, qty, sl, tp)
+        await self.client.market_order(symbol, signal.side, qty, sl)
 
         actual = None
         for _ in range(10):
@@ -491,16 +514,53 @@ class AMDEngine:
             if actual:
                 break
 
+        if actual is None:
+            try:
+                await self.client.close_position(symbol, signal.side, qty)
+            except Exception as exc:
+                log.warning("%s: аварийное закрытие не удалось: %s", symbol, exc)
+            await self._say(
+                f"🚨 <b>{symbol}</b>: вход отправлен, но позиция на бирже не подтверждена. "
+                "Проверьте счёт вручную."
+            )
+            return
+
+        if actual["sl"] <= 0:
+            try:
+                await self.client.set_trading_stop(symbol, sl=sl)
+            except Exception as exc:
+                await self.client.close_position(symbol, actual["side"], actual["size"])
+                await self._say(
+                    f"🚨 <b>{symbol}</b>: стоп не установлен, позиция закрывается. "
+                    f"{html.escape(str(exc))}"
+                )
+                return
+
+        try:
+            await self._place_take_profits(symbol, actual["side"], tp1_qty, tp1, tp2_qty, tp)
+        except Exception as exc:
+            await self.client.cancel_all(symbol)
+            await self.client.close_position(symbol, actual["side"], actual["size"])
+            await self._say(
+                f"🚨 <b>{symbol}</b>: тейки не выставлены, позиция закрывается. "
+                f"{html.escape(str(exc))}"
+            )
+            return
+
         position = Position(
             symbol=symbol,
             side=signal.side,
-            size=actual["size"] if actual else qty,
-            entry=actual["entry"] if actual else price,
+            size=actual["size"],
+            entry=actual["entry"] or price,
             sl=float(sl),
             tp=float(tp),
             grade=signal.grade,
             opened_ms=opened_ms,
             mark=price,
+            tp1=float(tp1),
+            tp1_qty=tp1_qty,
+            tp2_qty=tp2_qty,
+            init_size=actual["size"],
         )
         self.positions[symbol] = position
         state = self.states.get(symbol)
@@ -509,26 +569,31 @@ class AMDEngine:
         self.day.trades += 1
         self._save()
 
-        if actual and (actual["sl"] <= 0 or actual["tp"] <= 0):
-            try:
-                await self.client.set_trading_stop(symbol, sl=sl, tp=tp)
-            except Exception as exc:
-                await self.client.close_position(symbol, actual["side"], actual["size"])
-                await self._say(
-                    f"🚨 <b>{symbol}</b>: SL/TP не установлены, позиция закрывается. "
-                    f"{html.escape(str(exc))}"
-                )
-                return
-
         await self._say(
             f"✅ Открыт <b>{'LONG' if long else 'SHORT'} {symbol}</b> (Grade {signal.grade}, "
             f"объём ×{signal.vol_ratio:.1f})\n"
             f"Вход: <code>{position.entry}</code>\n"
             f"Объём: {float(position.size) * position.entry:.2f} USDT ({position.size})\n"
-            f"SL: <code>{sl}</code> | TP: <code>{tp}</code>\n"
-            f"R:R (с комиссией): {reward / risk:.2f}",
+            f"SL: <code>{sl}</code>\n"
+            f"TP1: <code>{tp1}</code> ({tp1_qty}) | TP2: <code>{tp}</code> ({tp2_qty})\n"
+            f"R:R до TP2 (с комиссией): {reward / risk:.2f}",
             symbol,
         )
+
+    async def _place_take_profits(
+        self, symbol: str, side: str, tp1_qty: str, tp1: str, tp2_qty: str, tp2: str
+    ) -> None:
+        await self.client.place_reduce_limit(symbol, side, tp1_qty, tp1)
+        await self.client.place_reduce_limit(symbol, side, tp2_qty, tp2)
+
+    def _tp1_reached(self, position: Position, size: str) -> bool:
+        if position.tp1_done or not position.init_size:
+            return False
+        remaining = float(size)
+        if position.tp2_qty:
+            return remaining <= float(position.tp2_qty) + 1e-12
+        initial = float(position.init_size)
+        return remaining <= initial * (1 - self.cfg.tp1_fraction) + 1e-12
 
     # ---------- безубыток ----------
 
@@ -552,7 +617,7 @@ class AMDEngine:
             instrument = self.client.instruments[symbol]
             target = position.entry * (1 + direction * self.cfg.be_offset_pct)
             stop = instrument.price(target, up=direction > 0)
-            if (price - float(stop)) * direction <= 0:
+            if not position.tp1_done and (price - float(stop)) * direction <= 0:
                 return
             await self.client.set_trading_stop(symbol, sl=stop)
             position.sl, position.be_done = float(stop), True
@@ -576,11 +641,15 @@ class AMDEngine:
         if float(update["size"]) <= 0:
             self._spawn(self.reconcile())
             return
+        size_changed = update["size"] != position.size
         position.size = update["size"]
         position.sl = update["sl"] or position.sl
-        position.tp = update["tp"] or position.tp
+        if update["tp"]:
+            position.tp = update["tp"]
         position.mark = update["mark"] or position.mark
         position.upnl = update["upnl"]
+        if size_changed:
+            self._spawn(self.reconcile())
 
     async def reconcile(self) -> None:
         async with self._trade_lock:
@@ -599,8 +668,16 @@ class AMDEngine:
                     continue
                 position.size = actual["size"]
                 position.entry = actual["entry"] or position.entry
-                position.sl, position.tp = actual["sl"], actual["tp"]
+                if actual["sl"] > 0:
+                    position.sl = actual["sl"]
+                if actual["tp"] > 0:
+                    position.tp = actual["tp"]
                 position.mark, position.upnl = actual["mark"], actual["upnl"]
+                if self._tp1_reached(position, actual["size"]):
+                    position.tp1_done = True
+                    self._spawn(self._after_tp1(position))
+                elif position.tp1 > 0:
+                    self._spawn(self._ensure_take_profits(position))
 
             if self.cfg.manage_external:
                 for symbol, actual in exchange.items():
@@ -626,6 +703,48 @@ class AMDEngine:
         await self._roll_day()
         await self._check_drawdown()
 
+    async def _ensure_take_profits(self, position: Position) -> None:
+        if position.tp1 <= 0 or position.symbol not in self.positions:
+            return
+        try:
+            orders = await self.client.open_orders(position.symbol)
+        except Exception as exc:
+            log.warning("%s: не удалось проверить тейки: %s", position.symbol, exc)
+            return
+        reduces = [
+            order for order in orders
+            if str(order.get("reduceOnly")).lower() in {"true", "1"}
+            and str(order.get("orderType", "")).lower() == "limit"
+        ]
+        if reduces:
+            return
+        try:
+            if position.tp1_done:
+                await self.client.place_reduce_limit(
+                    position.symbol, position.side, position.size, str(position.tp)
+                )
+            else:
+                await self._place_take_profits(
+                    position.symbol, position.side,
+                    position.tp1_qty, str(position.tp1),
+                    position.tp2_qty, str(position.tp),
+                )
+            log.info("%s: тейки восстановлены", position.symbol)
+        except Exception as exc:
+            log.warning("%s: тейки не восстановлены: %s", position.symbol, exc)
+
+    async def _after_tp1(self, position: Position) -> None:
+        await self._say(
+            f"🎯 <b>{position.symbol}</b>: TP1 исполнен, остаток {position.size}. "
+            f"Дальше цель <code>{position.tp}</code>",
+            position.symbol,
+        )
+        if not position.be_done:
+            direction = 1 if position.side == "Buy" else -1
+            price = position.mark or position.entry
+            await self._move_to_breakeven(position, price, direction)
+        self._save()
+
     async def _finalize(self, position: Position) -> None:
         records: list[dict] = []
         for attempt in range(8):
@@ -635,7 +754,9 @@ class AMDEngine:
             except Exception as exc:
                 log.warning("%s: closed-pnl недоступен: %s", position.symbol, exc)
                 continue
-            if sum(float(r.get("closedSize") or 0) for r in records) >= float(position.size) * 0.999:
+            closed_size = sum(float(r.get("closedSize") or 0) for r in records)
+            target = float(position.init_size or position.size)
+            if closed_size >= target * 0.999:
                 break
         if not records:
             await self._say(f"ℹ️ <b>{position.symbol}</b> закрыта, PnL получить не удалось")
@@ -745,6 +866,7 @@ class AMDEngine:
             actual = next((p for p in await self.client.positions() if p["symbol"] == symbol), None)
             if actual is None:
                 return False
+            await self.client.cancel_all(symbol)
             await self.client.close_position(symbol, actual["side"], actual["size"])
         self._spawn(self.reconcile())
         return True
@@ -755,6 +877,7 @@ class AMDEngine:
         async with self._trade_lock:
             for p in await self.client.positions():
                 try:
+                    await self.client.cancel_all(p["symbol"])
                     await self.client.close_position(p["symbol"], p["side"], p["size"])
                     sent += 1
                 except Exception as exc:

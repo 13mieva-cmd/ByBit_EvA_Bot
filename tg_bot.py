@@ -152,7 +152,10 @@ class TelegramUI:
                 await message.answer(
                     f"<b>{p['symbol']}</b> {side} (Grade {p['grade']})\n"
                     f"Размер: {p['size']}\nВход: <code>{p['entry']}</code>\n"
-                    f"SL: <code>{p['sl'] or 'нет'}</code> | TP: <code>{p['tp'] or 'нет'}</code>\n"
+                    f"SL: <code>{p['sl'] or 'нет'}</code>\n"
+                    f"TP1: <code>{p.get('tp1') or 'нет'}</code>"
+                    f"{' ✅' if p.get('tp1_done') else ''} | "
+                    f"TP2: <code>{p['tp'] or 'нет'}</code>\n"
                     f"PnL: <b>{p['upnl']:+.2f} USDT</b>\n"
                     f"Безубыток: {'✅' if p['be_done'] else '—'}",
                     reply_markup=close_keyboard(p["symbol"]),

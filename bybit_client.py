@@ -71,6 +71,15 @@ class Instrument:
             return None
         return format(qty.normalize(), "f")
 
+    def split_qty(self, qty: str, fraction: float) -> Optional[tuple[str, str]]:
+        """Делит объём на две части по шагу лота. None — если доля меньше минимума."""
+        total = Decimal(qty)
+        first = self._quantize(float(total * Decimal(str(fraction))), self.qty_step, ROUND_FLOOR)
+        second = total - first
+        if first < self.min_qty or second < self.min_qty:
+            return None
+        return format(first.normalize(), "f"), format(second.normalize(), "f")
+
 
 class BybitClient:
     def __init__(self, cfg: Config):
@@ -347,8 +356,10 @@ class BybitClient:
 
     # ---------- ордера ----------
 
-    async def market_order(self, symbol: str, side: str, qty: str, sl: str, tp: str) -> str:
-        """Маркет-вход с SL/TP. orderLinkId делает повторы идемпотентными."""
+    async def market_order(
+        self, symbol: str, side: str, qty: str, sl: str, tp: Optional[str] = None
+    ) -> str:
+        """Маркет-вход со стопом. TP можно не ставить: его выставят отдельными лимитами."""
         link_id = "amd-" + uuid.uuid4().hex[:24]
         params = {
             "category": "linear",
@@ -358,18 +369,57 @@ class BybitClient:
             "qty": qty,
             "positionIdx": 0,
             "stopLoss": sl,
-            "takeProfit": tp,
             "tpslMode": "Full",
             "slTriggerBy": "LastPrice",
-            "tpTriggerBy": "LastPrice",
             "orderLinkId": link_id,
         }
+        if tp:
+            params["takeProfit"] = tp
+            params["tpTriggerBy"] = "LastPrice"
         try:
             await self._request("POST", "/v5/order/create", params)
         except BybitAPIError as exc:
             if exc.code != 110072:
                 raise
         return link_id
+
+    async def place_reduce_limit(self, symbol: str, side: str, qty: str, price: str) -> str:
+        """Лимит на сокращение позиции. side — сторона открытой позиции."""
+        link_id = "amd-tp-" + uuid.uuid4().hex[:22]
+        try:
+            await self._request("POST", "/v5/order/create", {
+                "category": "linear",
+                "symbol": symbol,
+                "side": "Sell" if side == "Buy" else "Buy",
+                "orderType": "Limit",
+                "qty": qty,
+                "price": price,
+                "timeInForce": "GTC",
+                "positionIdx": 0,
+                "reduceOnly": True,
+                "orderLinkId": link_id,
+            })
+        except BybitAPIError as exc:
+            if exc.code != 110072:
+                raise
+        return link_id
+
+    async def cancel_all(self, symbol: str) -> None:
+        try:
+            await self._request(
+                "POST", "/v5/order/cancel-all", {"category": "linear", "symbol": symbol}
+            )
+        except BybitAPIError as exc:
+            if exc.code not in (110001, 110008, 110010):
+                raise
+
+    async def open_orders(self, symbol: str) -> list[dict]:
+        result = await self._request(
+            "GET",
+            "/v5/order/realtime",
+            {"category": "linear", "symbol": symbol, "openOnly": 0, "limit": 50},
+        )
+        return result.get("list", [])
 
     async def close_position(self, symbol: str, side: str, size: str) -> None:
         """Закрытие reduceOnly-маркетом. side — сторона открытой позиции."""
@@ -399,7 +449,7 @@ class BybitClient:
             params["stopLoss"] = sl
         if tp:
             params["takeProfit"] = tp
-        await self._set("/v5/position/trading-stop", params, ignore=(34040,))
+        await self._set("/v5/position/trading-stop", params, ignore=(34040, 34036))
 
 
 class BybitWebSocket:

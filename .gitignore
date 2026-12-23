@@ -2,3 +2,4 @@
 amd_state.json
 amd_state.json.tmp
 __pycache__/
+.venv/

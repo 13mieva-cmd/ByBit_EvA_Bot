@@ -81,6 +81,8 @@ class Config:
     funding_block_rate: float
     be_trigger: float
     be_offset_pct: float
+    tp1_fraction: float
+    tp1_path: float
     max_signal_age_sec: int
     reset_pause_candles: int
     notify_skips: bool
@@ -155,6 +157,8 @@ class Config:
             funding_block_rate=_float("FUNDING_BLOCK_RATE_PCT", 0.05) / 100,
             be_trigger=_float("BE_TRIGGER", 0.5),
             be_offset_pct=_float("BE_OFFSET_PCT", 0.12) / 100,
+            tp1_fraction=_float("TP1_FRACTION", 0.5),
+            tp1_path=_float("TP1_PATH", 0.5),
             max_signal_age_sec=_int("MAX_SIGNAL_AGE_SEC", 30),
             reset_pause_candles=_int("RESET_PAUSE_CANDLES", 4),
             notify_skips=_bool("NOTIFY_SKIPS", True),
@@ -180,6 +184,8 @@ class Config:
             (0 < self.range_min_pct < self.range_max_pct, "Неверные границы ширины диапазона"),
             (self.range_lookback <= 60 and self.volume_lookback <= 50, "Слишком большой lookback"),
             (0 < self.be_trigger < 1, "BE_TRIGGER: от 0 до 1"),
+            (0 < self.tp1_fraction < 1, "TP1_FRACTION: от 0 до 1"),
+            (0 < self.tp1_path < 1, "TP1_PATH: от 0 до 1"),
         )
         for ok, message in checks:
             if not ok:
