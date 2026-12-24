@@ -1,7 +1,0 @@
-.env
-amd_state.json
-amd_state.json.tmp
-trades.db
-trades.db-journal
-__pycache__/
-.venv/
