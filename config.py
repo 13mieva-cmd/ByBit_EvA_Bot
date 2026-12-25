@@ -17,7 +17,7 @@ def _f(name, default):
     try:
         return float(os.getenv(name, default))
     except (TypeError, ValueError):
-        return float(default)
+        raise ValueError("Invalid numeric configuration "+name)
 
 
 def _i(name, default):
@@ -25,7 +25,9 @@ def _i(name, default):
 
 
 # ---------- Режим и секреты ----------
-USE_DEMO = _b("USE_DEMO", True)
+USE_DEMO = True  # This replacement is Demo-only. No live endpoint or switching.
+if not _b("USE_DEMO", True) or os.getenv("BYBIT_MODE","DEMO").strip().upper() not in ("","DEMO"):
+    raise RuntimeError("EVA requires DEMO mode")
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
@@ -35,25 +37,14 @@ ENDPOINTS = {
         "private_ws": "wss://stream-demo.bybit.com/v5/private",
         "public_ws": "wss://stream.bybit.com/v5/public/linear",  # у Demo публичный стрим общий с mainnet
     },
-    "MAINNET": {
-        "rest": "https://api.bybit.com",
-        "private_ws": "wss://stream.bybit.com/v5/private",
-        "public_ws": "wss://stream.bybit.com/v5/public/linear",
-    },
+
 }
 
 
 def creds_for(mode):
-    """Ключи для режима DEMO / MAINNET."""
-    base_key = os.getenv("BYBIT_API_KEY", "").strip()
-    base_sec = os.getenv("BYBIT_API_SECRET", "").strip()
-    if mode == "DEMO":
-        k = os.getenv("BYBIT_DEMO_API_KEY", "").strip() or (base_key if USE_DEMO else "")
-        s = os.getenv("BYBIT_DEMO_API_SECRET", "").strip() or (base_sec if USE_DEMO else "")
-    else:
-        k = os.getenv("BYBIT_LIVE_API_KEY", "").strip() or (base_key if not USE_DEMO else "")
-        s = os.getenv("BYBIT_LIVE_API_SECRET", "").strip() or (base_sec if not USE_DEMO else "")
-    return k, s
+    if mode!="DEMO":
+        raise RuntimeError("EVA supports DEMO only")
+    return os.getenv("BYBIT_DEMO_API_KEY","").strip(), os.getenv("BYBIT_DEMO_API_SECRET","").strip()
 
 
 STATE_FILE = os.getenv("STATE_FILE") or ("/data/state.json" if os.path.isdir("/data") else "state.json")
@@ -101,11 +92,11 @@ STRUCT_BUFFER_PCT = 0.25
 MIN_SL_PCT = 1.10
 MAX_SL_PCT = 1.80
 TP_RATIO = 2.2
-ORDER_TTL = 45
-LEVERAGE = _i("LEVERAGE", 5)
+ORDER_TTL = _i("EVA_PULLBACK_TTL_SEC",10)
+LEVERAGE = _i("LEVERAGE", 10)
 MARGIN_USDT = _f("MARGIN_USDT", 10.0)
 MAX_OPEN_TRADES = _i("MAX_OPEN_TRADES", 3)
-SIGNAL_MAX_AGE_SEC = 120      # ручной вход по кнопке разрешён в течение 2 минут
+SIGNAL_MAX_AGE_SEC = ORDER_TTL      # ручной вход по кнопке разрешён в течение 2 минут
 
 # ---------- Стакан orderbook.50 и «разъедание» плотностей ----------
 OB_DEPTH = 50                  # храним только топ-50 уровней
@@ -139,7 +130,30 @@ BE_TRIGGER_X = 1.0            # безубыток при профите = 1.0 *
 BE_OFFSET_PCT = 0.20
 DAILY_LOSS_LIMIT = _f("DAILY_LOSS_LIMIT_USDT", 15.0)
 MAX_CONSECUTIVE_STOPS = _i("MAX_CONSECUTIVE_STOPS", 3)
-AUTO_TRADE_DEFAULT = _b("AUTO_TRADE", False)
+AUTO_TRADE_DEFAULT = False
+_shadow_value=os.getenv("EVA_SHADOW_ONLY","true").strip().lower()
+if _shadow_value not in ("true","false"):raise RuntimeError("EVA_SHADOW_ONLY must be true or false")
+SHADOW_ONLY = _shadow_value=="true"
+RISK_BUDGET_USDT = _f("EVA_RISK_BUDGET_USDT",1.90)
+MAX_HOLD_SEC = 90
+RUNNER_HOLD_SEC = 300
+TP1_NET_FLOOR = _f("EVA_TP1_NET_FLOOR_USDT",.05)
+MAX_ENTRY_SLIP_PCT = _f("EVA_MAX_ENTRY_SLIP_PCT",.08)
+STOP_SLIP_RATE = .0005
+FEE_BUFFER_RATE = .0002
+PENDING_POLL_SEC = .5
+
+def validate():
+    if not (0<MARGIN_USDT<=10 and LEVERAGE==10 and 1<=MAX_OPEN_TRADES<=3
+            and 0<DAILY_LOSS_LIMIT<=15 and 0<RISK_BUDGET_USDT<=1.90
+            and 8<=ORDER_TTL<=12 and 0<TP1_NET_FLOOR<=.30
+            and 0<MAX_ENTRY_SLIP_PCT<=.08):
+        raise RuntimeError("Unsafe EVA Demo configuration")
+
+LEGACY_IGNORED = tuple(k for k in ("TRADE_MARGIN_USDT","MAX_OPEN_POSITIONS","MAX_DAILY_LOSS_PCT",
+    "VOLUME_SPIKE_MULT","TOP_PAIRS_COUNT","SL_BUFFER_PCT","BE_OFFSET_PCT","BE_TRIGGER","MIN_RR",
+    "BTC_FILTER_PCT","RANGE_MAX_PCT","RANGE_MIN_PCT","COOLDOWN_MINUTES","MANAGE_EXTERNAL") if k in os.environ)
+validate()
 
 # ---------- Карточка в Telegram ----------
 CHART_CANDLES = 50            # сколько минутных свечей на графике

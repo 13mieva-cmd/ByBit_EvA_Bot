@@ -1,0 +1,38 @@
+SOLUSDT2026-12-22.csv.gz prints 562367 turnover 435841882.65 funnel {'total_events': 562367, 'warm_funding': 550385, 'min_volume': 190220, 'vol_ratio': 76507, 'delta': 63090, 'move': 1990}
+BTC eligible 0 {'btc_alpha': 1990}
+('passive', 0.0002, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('passive', 0.0002, 45) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('passive', 0.00055, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('passive', 0.00055, 45) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('confirm', 0.00055, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('confirm', 0.00055, 45) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+SOLUSDT2026-12-23.csv.gz prints 408276 turnover 317420467.5 funnel {'total_events': 408276, 'warm_funding': 393874, 'min_volume': 94054, 'vol_ratio': 52371, 'delta': 44671, 'move': 736}
+BTC eligible 0 {'btc_alpha': 736}
+('passive', 0.0002, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('passive', 0.0002, 45) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('passive', 0.00055, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('passive', 0.00055, 45) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('confirm', 0.00055, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+('confirm', 0.00055, 45) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {}
+NEARUSDT2026-12-22.csv.gz prints 270107 turnover 115483915.35 funnel {'total_events': 270107, 'warm_funding': 255922, 'min_volume': 38571, 'vol_ratio': 23485, 'delta': 17736, 'move': 4213}
+BTC eligible 3248 {'btc_guard': 510, 'btc_alpha': 455}
+('passive', 0.0002, 10) {'n': 1, 'pnl': 0.0495, 'expectancy': 0.0495, 'winrate': 1.0, 'drawdown': 0.0, 'tp1': 0} {'signals': 6, 'not_filled': 5, 'trades': 1}
+('passive', 0.0002, 45) {'n': 2, 'pnl': 0.0183, 'expectancy': 0.0092, 'winrate': 0.5, 'drawdown': 0.0312, 'tp1': 0} {'signals': 6, 'trades': 2, 'not_filled': 4}
+('passive', 0.00055, 10) {'n': 1, 'pnl': 0.0146, 'expectancy': 0.0146, 'winrate': 1.0, 'drawdown': 0.0, 'tp1': 0} {'signals': 6, 'not_filled': 5, 'trades': 1}
+('passive', 0.00055, 45) {'n': 2, 'pnl': -0.0516, 'expectancy': -0.0258, 'winrate': 0.5, 'drawdown': 0.0661, 'tp1': 0} {'signals': 6, 'trades': 2, 'not_filled': 4}
+('confirm', 0.00055, 10) {'n': 0, 'pnl': 0.0, 'expectancy': None, 'winrate': None, 'drawdown': 0.0, 'tp1': 0} {'signals': 7, 'not_filled': 7}
+('confirm', 0.00055, 45) {'n': 2, 'pnl': -0.286, 'expectancy': -0.143, 'winrate': 0.5, 'drawdown': 0.3676, 'tp1': 0} {'signals': 6, 'trades': 2, 'not_filled': 4}
+NEARUSDT2026-12-23.csv.gz prints 183717 turnover 69996228.79 funnel {'total_events': 183717, 'warm_funding': 166528, 'min_volume': 12283, 'vol_ratio': 10891, 'delta': 9485, 'move': 788}
+BTC eligible 648 {'btc_alpha': 140}
+('passive', 0.0002, 10) {'n': 3, 'pnl': -0.244, 'expectancy': -0.0813, 'winrate': 0.3333, 'drawdown': 0.3874, 'tp1': 1} {'signals': 3, 'trades': 3}
+('passive', 0.0002, 45) {'n': 3, 'pnl': -0.244, 'expectancy': -0.0813, 'winrate': 0.3333, 'drawdown': 0.3874, 'tp1': 1} {'signals': 3, 'trades': 3}
+('passive', 0.00055, 10) {'n': 3, 'pnl': -0.3489, 'expectancy': -0.1163, 'winrate': 0.3333, 'drawdown': 0.4573, 'tp1': 1} {'signals': 3, 'trades': 3}
+('passive', 0.00055, 45) {'n': 3, 'pnl': -0.3489, 'expectancy': -0.1163, 'winrate': 0.3333, 'drawdown': 0.4573, 'tp1': 1} {'signals': 3, 'trades': 3}
+('confirm', 0.00055, 10) {'n': 2, 'pnl': -0.2293, 'expectancy': -0.1146, 'winrate': 0.5, 'drawdown': 0.3651, 'tp1': 1} {'signals': 3, 'not_filled': 1, 'trades': 2}
+('confirm', 0.00055, 45) {'n': 3, 'pnl': -0.3643, 'expectancy': -0.1214, 'winrate': 0.3333, 'drawdown': 0.5001, 'tp1': 1} {'signals': 3, 'trades': 3}
+TOTAL ('passive', 0.0002, 10) {'n': 4, 'pnl': -0.1945, 'expectancy': -0.0486, 'winrate': 0.5, 'drawdown': 0.3874, 'tp1': 1}
+TOTAL ('passive', 0.0002, 45) {'n': 5, 'pnl': -0.2256, 'expectancy': -0.0451, 'winrate': 0.4, 'drawdown': 0.3874, 'tp1': 1}
+TOTAL ('passive', 0.00055, 10) {'n': 4, 'pnl': -0.3343, 'expectancy': -0.0836, 'winrate': 0.5, 'drawdown': 0.4573, 'tp1': 1}
+TOTAL ('passive', 0.00055, 45) {'n': 5, 'pnl': -0.4004, 'expectancy': -0.0801, 'winrate': 0.4, 'drawdown': 0.5089, 'tp1': 1}
+TOTAL ('confirm', 0.00055, 10) {'n': 2, 'pnl': -0.2293, 'expectancy': -0.1146, 'winrate': 0.5, 'drawdown': 0.3651, 'tp1': 1}
+TOTAL ('confirm', 0.00055, 45) {'n': 5, 'pnl': -0.6503, 'expectancy': -0.1301, 'winrate': 0.4, 'drawdown': 0.7861, 'tp1': 1}

@@ -1,0 +1,13 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+state.json
+data/
+*.db
+*.sqlite
+*.csv.gz
+*.zip
+
+eva-shadow-*.jsonl

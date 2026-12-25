@@ -1,1 +1,1 @@
-worker: python bot.py
+worker: python EVA-treiding.py

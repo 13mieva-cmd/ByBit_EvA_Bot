@@ -4,6 +4,7 @@
 Тяжёлый анализ (топ-20, поиск плотностей) — не чаще OB_SCAN_SEC на монету. Хранится максимум ~OB_DEPTH уровней.
 """
 import heapq
+import math
 import time
 from collections import deque
 
@@ -16,6 +17,16 @@ def exec_check(book, notional):
     bids, asks = book.get("b") or [], book.get("a") or []
     if not bids or not asks:
         return False, "пустой стакан", 0.0, 0.0
+    try:
+        if any(not math.isfinite(p) or not math.isfinite(q) or p<=0 or q<=0
+               for p,q in bids[:5]+asks[:5]):
+            raise ValueError
+        if bids[0][0]>=asks[0][0]:
+            raise ValueError
+        if any(bids[i][0]<=bids[i+1][0] for i in range(min(len(bids),5)-1)) or any(asks[i][0]>=asks[i+1][0] for i in range(min(len(asks),5)-1)):
+            raise ValueError
+    except (TypeError,ValueError,IndexError):
+        return False, "невалидный или пересечённый стакан", 0.0, 0.0
     spread = (asks[0][0] - bids[0][0]) / bids[0][0] * 100
     liq = min(sum(p * s for p, s in bids[:5]), sum(p * s for p, s in asks[:5]))
     if spread > config.MAX_SPREAD_PCT:
@@ -44,37 +55,94 @@ class OrderBook:
     def reset(self):
         self.bids, self.asks = {}, {}
         self.walls = {}
+        self.trades.clear()
+        self.events.clear()
         self.ready, self.upd, self.last_scan = False, 0.0, 0.0
+        self.event_ts = 0.0
+        self.update_id = self.seq = None
 
     # ---------- поток ----------
-    def apply(self, snapshot, b, a, now):
+    def apply(self, snapshot, b, a, now, *, event_ts=None, update_id=None, seq=None):
+        """Apply exchange snapshot/delta. Timestamps are epoch seconds; sequence IDs must be integers.
+        Duplicate/older deltas never renew freshness. A malformed/crossed update
+        invalidates the book until a new snapshot. Sequence numbers need not be
+        consecutive; Bybit does not promise +1 for this topic.
+        """
+        if not snapshot and not self.ready:
+            return False
+        try:
+            if (not isinstance(update_id,int) or isinstance(update_id,bool) or update_id<=0
+                or not isinstance(seq,int) or isinstance(seq,bool) or seq<=0
+                or not math.isfinite(event_ts) or not -.5<=now-event_ts<=2):
+                raise ValueError
+        except (TypeError,ValueError):
+            self.reset()
+            return False
+        if self.ready and event_ts<self.event_ts:
+            return False
+        # Service reset u=1/snapshot replaces the whole book. Ignore exact
+        # duplicate snapshot; never refresh freshness from repeated sequence.
+        if self.ready and not snapshot:
+            if update_id<=self.update_id and seq<=self.seq:
+                return False
+            if update_id<=self.update_id or seq<=self.seq:
+                self.reset()
+                return False
+        if (self.ready and snapshot and update_id==self.update_id and seq==self.seq
+                and event_ts<=self.event_ts):
+            return False
+        try:
+            rows=[]
+            for side in (b,a):
+                parsed=[]
+                for p,q in side:
+                    p,q=float(p),float(q)
+                    if not math.isfinite(p) or not math.isfinite(q) or p<=0 or q<0:
+                        raise ValueError
+                    parsed.append((p,q))
+                if len({p for p,_ in parsed})!=len(parsed):
+                    raise ValueError
+                rows.append(parsed)
+        except (TypeError,ValueError,OverflowError):
+            self.reset()
+            return False
         if snapshot:
-            self.bids.clear()
-            self.asks.clear()
-            self.walls.clear()
-        for book, rows in ((self.bids, b), (self.asks, a)):
-            for p, s in rows:
-                sz = float(s)
-                if sz == 0.0:
-                    book.pop(float(p), None)
+            self.reset()
+        for book, side in ((self.bids,rows[0]),(self.asks,rows[1])):
+            for p,sz in side:
+                if sz==0:
+                    book.pop(p,None)
                 else:
-                    book[float(p)] = sz
-        keep = config.OB_DEPTH
-        if len(self.bids) > keep + 15:
-            self.bids = dict(heapq.nlargest(keep, self.bids.items()))
-        if len(self.asks) > keep + 15:
-            self.asks = dict(heapq.nsmallest(keep, self.asks.items()))
-        self.ready, self.upd = True, now
+                    book[p]=sz
+        keep=config.OB_DEPTH
+        if len(self.bids)>keep+15:
+            self.bids=dict(heapq.nlargest(keep,self.bids.items()))
+        if len(self.asks)>keep+15:
+            self.asks=dict(heapq.nsmallest(keep,self.asks.items()))
+        if not self.bids or not self.asks or max(self.bids)>=min(self.asks):
+            self.reset()
+            return False
+        self.ready,self.upd,self.event_ts=True,now,event_ts
+        self.update_id,self.seq=update_id,seq
+        return True
 
-    def on_trade(self, now, price, size, is_buy):
-        tr = self.trades
-        tr.append((now, price, size, is_buy))
-        lim = now - config.WALL_TRACK_SEC - 1
-        while tr and tr[0][0] < lim:
+    def on_trade(self, event_ts, price, size, is_buy, now=None):
+        now=time.time() if now is None else now
+        if (not all(math.isfinite(x) for x in (event_ts,price,size))
+            or not -.5<=now-event_ts<=2 or price<=0 or size<=0
+            or (self.trades and event_ts<self.trades[-1][0])):
+            return False
+        tr=self.trades
+        tr.append((event_ts,price,size,is_buy))
+        lim=event_ts-config.WALL_TRACK_SEC-1
+        while tr and tr[0][0]<lim:
             tr.popleft()
+        return True
 
     def fresh(self, now, ttl=3.0):
-        return self.ready and bool(self.bids) and bool(self.asks) and now - self.upd <= ttl
+        return (self.ready and bool(self.bids) and bool(self.asks)
+                and max(self.bids)<min(self.asks)
+                and 0<=now-self.upd<=ttl and -.5<=now-self.event_ts<=min(ttl,2))
 
     def lists(self, n=25):
         """Стакан в формате REST-клиента: списки (цена, объём) от лучшей цены."""
@@ -95,7 +163,7 @@ class OrderBook:
         return tot
 
     def scan(self, now):
-        if not self.ready or now - self.last_scan < config.OB_SCAN_SEC or not self.bids or not self.asks:
+        if not self.fresh(now) or now - self.last_scan < config.OB_SCAN_SEC:
             return
         self.last_scan = now
         mid = (max(self.bids) + min(self.asks)) / 2
@@ -131,6 +199,8 @@ class OrderBook:
                 del self.walls[key]
 
     def recent_event(self, kind, wall_side, now, ttl=None):
+        if not self.fresh(now):
+            return None
         ttl = config.EROSION_EVENT_TTL if ttl is None else ttl
         for ev in reversed(self.events):
             if now - ev["t"] > ttl:

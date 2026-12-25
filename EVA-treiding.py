@@ -6,6 +6,8 @@ import hmac
 import html
 import json
 import logging
+import math
+import signal
 import os
 import sys
 import time
@@ -21,6 +23,11 @@ from bybit_api import BybitClient, BybitError
 from chart_builder import build_chart
 from context_analyzer import analyze, fp
 from orderbook_tracker import OrderBook, exec_check
+from pullback_confirmation import PullbackConfirmation, fresh_trade
+from persistent_state import load_state as read_state, save_state as write_state, verify_volume
+from eva_execution import Execution
+from eva_shadow import Journal, Shadow
+from eva_ownership import position_matches
 from telegram_api import MAIN_KEYBOARD, Telegram
 
 log = logging.getLogger("scanner")
@@ -49,7 +56,7 @@ def funding_quiet(ts):
 CSV_COLS = ["закрыта_UTC", "открыта_UTC", "длит_мин", "режим", "монета", "сторона", "авто", "PnL", "комиссии", "причина",
             "вход", "выход", "объём", "скоринг", "сумма_баллов", "фаза", "ADX", "лента_x", "лента_принтов_с", "разъедание",
             "разъедание_$", "спуфинг", "откат_%", "спред_%", "SL_%", "TP_%", "БЕ_x_SL",
-            "дельта", "объём_x", "альфа_%", "импульс_%", "фандинг_%", "24ч_%", "плита_x"]
+            "дельта", "объём_x", "альфа_%", "импульс_%", "фандинг_%", "24ч_%", "плита_x", "verified"]
 
 
 def trades_csv(trades):
@@ -81,7 +88,7 @@ def trades_csv(trades):
             n(c["pullback"] * 100, 0) if "pullback" in c else "",
             n(c.get("spread"), 3), n(c.get("sl_pct"), 2), n(c.get("tp_pct"), 2), n(c.get("be_x"), 1),
             n(c["delta"] * 100, 0) if "delta" in c else "", n(c.get("ratio"), 1), n(c.get("alpha"), 2), n(c.get("move"), 2),
-            n(c["funding"] * 100, 4) if "funding" in c else "", n(c.get("ch24"), 1), n(c.get("wall"), 1)])
+            n(c["funding"] * 100, 4) if "funding" in c else "", n(c.get("ch24"), 1), n(c.get("wall"), 1), int(bool(tr.get("verified")))])
     return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
 
@@ -96,38 +103,6 @@ def signal_ctx(r, p):
             "delta": round(r["delta"], 3), "ratio": round(r["ratio"], 2), "alpha": round(r["alpha"], 3),
             "move": round(r["move"], 3), "funding": r["funding"], "ch24": round(r["ch24"], 2),
             "wall": round(r["wall_ratio"], 2), "market": bool(p.market)}
-
-
-def parse_closed(rows, side):
-    """Итог закрытия по строкам closed-pnl: (чистый PnL, средняя цена выхода, комиссии, закрытый объём).
-    Bybit: если closedPnl не включает комиссии (сверка с (exit-entry)*qty), вычитаем openFee+closeFee сами."""
-    d = 1 if side == "LONG" else -1
-    f = lambda x: float(x) if x not in (None, "") else 0.0  # noqa: E731
-    raw = sum(f(r.get("closedPnl")) for r in rows)
-    size = sum(f(r.get("closedSize")) for r in rows)
-    fees = sum(f(r.get("openFee")) + f(r.get("closeFee")) for r in rows)
-    gross = sum((f(r.get("avgExitPrice")) - f(r.get("avgEntryPrice"))) * f(r.get("closedSize")) * d for r in rows)
-    pnl = raw
-    if fees > 0 and size > 0 and gross and abs(raw - gross) < abs(raw - (gross - fees)):
-        pnl = raw - fees       # closedPnl пришёл «грязным» — комиссии не учтены
-    exit_p = (sum(f(r.get("avgExitPrice")) * f(r.get("closedSize")) for r in rows) / size) if size else f(rows[0].get("avgExitPrice"))
-    return pnl, exit_p, fees, size
-
-
-def classify_close(pos, exit_p, pnl):
-    """Причина закрытия: ближайший к цене выхода уровень (TP / исходный SL / безубыток) в пределах 0.3% от входа."""
-    d = 1 if pos["side"] == "LONG" else -1
-    entry = pos["entry"]
-    if pos.get("manual_close"):
-        return "закрыта вручную"
-    if exit_p:
-        levels = [("Take-Profit", pos["tp_price"]),
-                  ("Stop-Loss", entry * (1 - d * pos["sl_pct"] / 100)),
-                  ("Stop-Loss (безубыток)", entry * (1 + d * config.BE_OFFSET_PCT / 100))]
-        name, dist = min(((n, abs(exit_p - p) / entry) for n, p in levels), key=lambda x: x[1])
-        if dist <= 0.003:
-            return name
-    return "закрыта в плюс" if pnl > 0 else "закрыта в минус"
 
 
 MSK = timezone(timedelta(hours=config.LOCAL_TZ_HOURS))
@@ -236,11 +211,12 @@ class Pending:
         self.created = time.time()
         self.task = None
         self.card, self.market = None, False
+        self.stage="watch";self.watch=None;self.flow_epoch=None
 
 
 class Bot:
     def __init__(self):
-        self.mode = "DEMO" if config.USE_DEMO else "MAINNET"
+        self.mode = "DEMO"
         self.api = BybitClient(self.mode)
         self.tg = Telegram(config.TG_TOKEN, config.TG_CHAT_ID)
         self.state = self.load_state()
@@ -256,6 +232,15 @@ class Bot:
         self.shards = 0
         self.bt_running = False
         self._bg = set()
+        self.stopping=False
+        self.account_generation=0
+        self.shutdown=asyncio.Event();self.wake=asyncio.Event()
+        self.notices=asyncio.Queue(maxsize=30)
+        self.execution=Execution(self)
+        self.shadow=Shadow(Journal(os.path.join(os.path.dirname(config.STATE_FILE),"eva-shadow-v1.jsonl")),config.MAX_OPEN_TRADES) if config.SHADOW_ONLY else None
+        for sym,intent in self.state["execution_pending"].items():
+            p=Pending(intent["res"],intent.get("order_id"),float(intent["qty"]),intent["auto"],intent["res"]["price"])
+            p.stage="intent";self.pending[sym]=p
 
     # ---------- состояние ----------
     @property
@@ -263,32 +248,35 @@ class Bot:
         return self.state["positions"].setdefault(self.mode, {})
 
     def load_state(self):
-        try:
-            with open(config.STATE_FILE, "r", encoding="utf-8") as f:
-                st = json.load(f)
-        except Exception:  # noqa: BLE001
-            st = {}
-        st.setdefault("auto", config.AUTO_TRADE_DEFAULT)
-        st.setdefault("trades", [])
-        st.setdefault("acct", {})
-        st.setdefault("positions", {})
-        return st
+        return read_state(config.STATE_FILE)
 
     def save_state(self):
-        try:
-            path = config.STATE_FILE
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.state, f, ensure_ascii=False)
-            os.replace(tmp, path)
-        except Exception as e:  # noqa: BLE001
-            log.warning("Не удалось сохранить состояние: %s", e)
+        try:write_state(config.STATE_FILE,self.state)
+        except Exception:
+            self.state["auto"]=False
+            if hasattr(self,"execution"):self.execution.ready=False
+            raise
+
+    def stop(self):
+        self.stopping=True
+        self.state["auto"]=False
+        self.execution.ready=False
+        self.shutdown.set()
+
+    def queue_notice(self,text):
+        try:self.notices.put_nowait(text)
+        except asyncio.QueueFull:log.warning("EVA notice dropped")
+
+    async def notice_loop(self):
+        while not self.stopping:
+            text=await self.notices.get()
+            try:await asyncio.wait_for(self.tg.send(text),3)
+            except Exception:log.warning("EVA notice failed")
 
     def acct(self):
         a = self.state["acct"].setdefault(self.mode, {"day": utc_day(), "pnl": 0.0, "stops": 0, "kill": False, "reason": ""})
         if a["day"] != utc_day():  # новый день UTC — дневные счётчики и Kill-Switch сбрасываются
-            a.update({"day": utc_day(), "pnl": 0.0, "stops": 0, "kill": False, "reason": ""})
+            a.update({"day": utc_day(), "pnl": 0.0, "stops": 0, "kill": False, "reason": "", "legacy_guard_pnl":0.0})
         return a
 
     def spawn(self, coro):
@@ -305,25 +293,37 @@ class Bot:
             await self.api.load_instruments()
             await self.refresh_tickers()
             self.select_symbols()
-            await self.api.ensure_margin_mode()
-            await self.tg.set_commands()
-            self.private_task = self.spawn(self.private_ws())
+            if self.shadow is None:await self.execution.reconcile()
+            elif self.positions or self.execution.durable:
+                raise RuntimeError("Shadow requires no unresolved owned trade state")
+            try:
+                if config.TG_TOKEN:await asyncio.wait_for(self.tg.set_commands(),3)
+            except Exception:log.warning("Telegram menu update delayed")
+            if self.shadow is None:self.private_task = self.spawn(self.private_ws())
             chunks = [self.symbols[i:i + config.WS_SHARD_SIZE] for i in range(0, len(self.symbols), config.WS_SHARD_SIZE)] or [[]]
             self.shards = len(chunks)
             for idx, ch in enumerate(chunks):
                 self.spawn(self.public_ws(idx, ch + (["BTCUSDT"] if idx == 0 else [])))
-            for coro in (self.ticker_loop(), self.position_loop(), self.reconcile_loop(), self.tg_loop()):
+            loops=[self.ticker_loop(),self.reconcile_loop() if self.shadow is None else self.shadow_loop()]
+            if config.TG_TOKEN:loops.extend((self.tg_loop(),self.notice_loop()))
+            for coro in loops:
                 self.spawn(coro)
             for s_ in self.positions:
                 self.set_phase(s_, "open")
             restored = len(self.positions)
-            await self.tg.send(
-                f"🚀 <b>Бот запущен</b> | режим <b>{self.mode_label()}</b>\n"
-                f"Монет в мониторинге: {len(self.symbols)} (оборот 24ч ≥ ${usd(config.MIN_24H_TURNOVER_USDT)}, стакан orderbook.50)\n"
-                f"Авто-торговля: <b>{'ВКЛ' if self.state['auto'] else 'ВЫКЛ'}</b>"
-                + (f"\n♻️ Восстановлено позиций: {restored}" if restored else ""), MAIN_KEYBOARD)
-            await asyncio.Event().wait()
+            if self.shadow:self.queue_notice("EVA SHADOW: A/B/C, только public data, ордеров нет.")
+            else:self.queue_notice(f"EVA Demo запущен на паузе. Монет {len(self.symbols)}, восстановления {restored}, сверка {'OK' if self.execution.ready else 'BLOCK'}.")
+            loop=asyncio.get_running_loop()
+            for sig in (signal.SIGTERM,signal.SIGINT):
+                loop.add_signal_handler(sig,self.stop)
+            await self.shutdown.wait()
         finally:
+            self.stop()
+            if self.shadow:
+                for sym in list(self.shadow.active):self.shadow.censor(sym,"worker_stop",time.time())
+            tasks=list(self._bg)
+            for task in tasks:task.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
             await self.api.close()
             await self.tg.close()
 
@@ -397,6 +397,11 @@ class Bot:
                     pinger.cancel()
                 if counted:
                     self.public_up = max(0, self.public_up - 1)
+                    for sym in symbols:
+                        if self.shadow:self.shadow.censor(sym,"public_disconnect",time.time())
+                        if sym in self.flows:self.flows[sym].reset()
+                        if sym in self.books:self.books[sym].reset()
+                        if sym=="BTCUSDT":self.btc_hist.clear();self.btc_local=0
             await asyncio.sleep(3)
 
     def on_public(self, raw):
@@ -407,23 +412,37 @@ class Bot:
                 bk = self.books.get(topic.rsplit(".", 1)[1])
                 if bk is not None:
                     d, now_l = msg["data"], time.time()
-                    bk.apply(msg.get("type") == "snapshot" or d.get("u") == 1, d.get("b", ()), d.get("a", ()), now_l)
-                    bk.scan(now_l)
+                    ts=msg.get("cts") or msg.get("ts")
+                    if ts is None:bk.reset();return
+                    if bk.apply(msg.get("type")=="snapshot" or d.get("u")==1,d.get("b",()),d.get("a",()),now_l,event_ts=float(ts)/1000,update_id=d.get("u"),seq=d.get("seq")):
+                        bk.scan(now_l)
+                        sym=topic.rsplit(".",1)[1]
+                        if self.shadow and sym in self.shadow.active:
+                            fl=self.flows.get(sym);book=bk.lists(25)
+                            vol=(fl.buy4+fl.sell4) if fl else 0
+                            self.shadow.book(sym,now_l,book,float(ts)/1000,{"signed_aggression":(fl.buy4-fl.sell4)/vol if vol else None,"erosion_bid":bool(bk.recent_event("WALL_EROSION","b",now_l)),"erosion_ask":bool(bk.recent_event("WALL_EROSION","a",now_l))})
                 return
             if not topic.startswith("publicTrade."):
                 return
             sym, data = topic[12:], msg["data"]
             if sym == "BTCUSDT":
+                accepted_ts=0
                 for tr in data:
-                    sec = int(tr["T"] / 1000)
+                    t=float(tr["T"])/1000
+                    if not fresh_trade(t,time.time()):continue
+                    sec = int(t)
                     p = float(tr["p"])
+                    if not math.isfinite(p) or p<=0 or (self.btc_hist and sec<self.btc_hist[-1][0]):continue
+                    accepted_ts=t
                     if self.btc_hist and self.btc_hist[-1][0] == sec:
                         self.btc_hist[-1][1] = p
                     else:
                         self.btc_hist.append([sec, p])
+                if not self.btc_hist or not accepted_ts:return
+                sec=self.btc_hist[-1][0]
                 while self.btc_hist and self.btc_hist[0][0] < sec - 200:
                     self.btc_hist.popleft()
-                self.btc_local = time.time()
+                self.btc_local = accepted_ts
                 return
             fl = self.flows.get(sym)
             if fl is None:
@@ -434,12 +453,14 @@ class Bot:
                 t = tr["T"] / 1000
                 p = float(tr["p"])
                 v = float(tr["v"])
+                if not fresh_trade(t,now_l,fl.d4[-1][0] if fl.d4 else None) or not math.isfinite(p) or not math.isfinite(v) or min(p,v)<=0:continue
                 fl.add(t, p, p * v, tr["S"] == "Buy")
+                if self.shadow:self.shadow.trade(sym,t,p)
                 if bk is not None:
-                    bk.on_trade(now_l, p, v, tr["S"] == "Buy")
+                    bk.on_trade(t,p,v,tr["S"]=="Buy",now=now_l)
                 now = t
-            fl.trim(now)
-            self.check_signal(sym, fl)
+            fl.trim(time.time())
+            if now and fl.d4 and fresh_trade(fl.d4[-1][0],time.time()):self.check_signal(sym, fl)
         except Exception:  # noqa: BLE001
             log.exception("on_public")
 
@@ -456,11 +477,13 @@ class Bot:
         return (last_p / base - 1) * 100
 
     def btc_against(self, side):
+        if not self.btc_hist or time.time()-self.btc_local>2 or self.btc_hist[-1][0]-self.btc_hist[0][0]<config.BTC_GUARD_WINDOW:return True
         ch = self.btc_change(config.BTC_GUARD_WINDOW)
         return (side == "LONG" and ch < -config.BTC_GUARD_PCT) or (side == "SHORT" and ch > config.BTC_GUARD_PCT)
 
     # ---------- Уровень 1: детектор ----------
     def check_signal(self, sym, fl):
+        if self.stopping or not fl.d4 or not fresh_trade(fl.d4[-1][0],time.time()):return
         vol4 = fl.buy4 + fl.sell4
         if vol4 < config.MIN_VOL_USD:
             return
@@ -501,8 +524,9 @@ class Bot:
         def reject(why):
             self.st(sym)["until"] = nowl + 10
             log.info("L1 отказ %s %s: %s", sym, side, why)
+            if self.shadow:self.shadow.event("reject",ts=nowl,symbol=sym,side=side,stage="L1",reason=why)
 
-        if nowl - self.btc_local > 10 or not self.btc_hist:
+        if nowl - self.btc_local > 2 or not self.btc_hist or self.btc_hist[-1][0]-self.btc_hist[0][0]<config.BTC_GUARD_WINDOW:
             return reject("нет свежих данных BTC")
         ch2 = self.btc_change(config.BTC_GUARD_WINDOW)
         if (side == "LONG" and ch2 < -config.BTC_GUARD_PCT) or (side == "SHORT" and ch2 > config.BTC_GUARD_PCT):
@@ -525,24 +549,26 @@ class Bot:
         tps, tps_avg, tps_x = fl.tps_stats()
         sig = {"symbol": sym, "side": side, "start": start, "peak": peak, "price": fl.last, "ratio": ratio,
                "vol4": vol4, "delta": delta, "move": move, "alpha": alpha, "ch24": pct24, "funding": funding, "btc2": ch2,
-               "tps": tps, "tps_avg": tps_avg, "tps_x": tps_x}
+               "tps": tps, "tps_avg": tps_avg, "tps_x": tps_x,"event_ts":fl.d4[-1][0],"flow_epoch":fl.since}
         log.info("L1 кандидат %s %s x%.1f Δ%.0f%% +%.2f%% α%.2f TPS x%.1f", sym, side, ratio, delta * 100, move, alpha, tps_x)
         self.spawn(self.process_signal(sig))
 
     # ---------- состояние монеты (symbol_state) ----------
     def st(self, sym):
-        return self.symbol_state.setdefault(sym, {"phase": "idle", "until": 0.0})
+        return self.symbol_state.setdefault(sym, {"phase": "idle", "until": self.state["cooldowns"].get(sym,0.0)})
 
     def set_phase(self, sym, phase, cooldown=0):
         s = self.st(sym)
         s["phase"] = phase
         if cooldown:
             s["until"] = time.time() + cooldown
+            self.state["cooldowns"][sym]=s["until"]
 
     def release_symbol(self, sym, cooldown):
         """Монета свободна, но на паузе: CANCEL_COOLDOWN_SEC после отмены, TRADE_COOLDOWN_SEC после сделки."""
         self.set_phase(sym, "idle", cooldown)
         self.active.pop(sym, None)
+        self.save_state()
 
     def purge_cards(self):
         now = time.time()
@@ -561,12 +587,17 @@ class Bot:
         sym, card = sig["symbol"], None
         try:
             bk = self.books.get(sym)
-            if bk is not None and bk.fresh(time.time()):   # живой стакан из WS — REST-запрос не нужен
-                candles = await self.api.klines(sym, "1", config.KLINES_LIMIT)
-                book = bk.lists(25)
-            else:
-                candles, book = await asyncio.gather(
-                    self.api.klines(sym, "1", config.KLINES_LIMIT), self.api.orderbook(sym, 25))
+            if bk is None or not bk.fresh(time.time()):
+                if self.shadow:self.shadow.event("reject",ts=time.time(),symbol=sym,side=sig["side"],stage="L2",reason="book_stale")
+                return
+            candles=await self.api.klines(sym,"1",config.KLINES_LIMIT)
+            fl=self.flows[sym]
+            if (not bk.fresh(time.time()) or fl.since!=sig["flow_epoch"] or not fl.d4
+                    or fl.d4[0][0]>sig["event_ts"] or time.time()-sig["event_ts"]>4
+                    or not fresh_trade(fl.d4[-1][0],time.time())):
+                if self.shadow:self.shadow.event("reject",ts=time.time(),symbol=sym,side=sig["side"],stage="L2",reason="signal_stale_after_klines")
+                return
+            book=bk.lists(25)
             if bk is not None:  # разъедание: ask-плотность съедают покупатели (LONG), bid-плотность — продавцы (SHORT)
                 wall_side, now_t = ("a" if sig["side"] == "LONG" else "b"), time.time()
                 sig["erosion"] = bk.recent_event("WALL_EROSION", wall_side, now_t)
@@ -575,8 +606,14 @@ class Bot:
             res, why = analyze(sig, candles, book, self.tickers.get(sym))
             if not res:
                 log.info("L2 отказ %s %s: %s", sym, sig["side"], why)
+                if self.shadow:self.shadow.event("reject",ts=time.time(),symbol=sym,side=sig["side"],stage="L2",reason=why)
                 return
-            res["ts"] = time.time()
+            res["ts"] = sig["event_ts"]
+            if self.shadow:
+                if res["gate_ok"] and res["score"]>=res["min_score"]:
+                    self.spawn(self.shadow_watch(res))
+                else:self.shadow.event("reject",ts=time.time(),symbol=sym,side=res["side"],stage="score",reason="score_or_regime")
+                return
             sid = str(int(res["ts"] * 1000) % 10 ** 9)
             res["sid"] = sid
             card = Card(res, sid)
@@ -693,43 +730,15 @@ class Bot:
 
     @staticmethod
     def influence(r):
-        """Как фаза рынка, стакан и лента повлияли на балл, порог и размер тейк-профита."""
-        trend = r["phase"] == "TREND"
-        out = []
-        if trend:
-            out.append(f"• Фаза ТРЕНД (ADX {r['adx']:.0f}): порог авто-входа {r['min_score']}, TP = {r['tp_ratio']:g}×SL (+{r['tp_pct']:.2f}%), "
-                       f"безубыток с {r['be_x']:g}×SL")
-        else:
-            out.append(f"• Фаза ФЛЭТ (ADX {r['adx']:.0f}): порог ужесточён до {r['min_score']}, TP урезан до {r['tp_ratio']:g}×SL "
-                       f"(+{r['tp_pct']:.2f}% вместо +{r['sl_pct'] * config.TP_RATIO:.2f}%), безубыток раньше — с {r['be_x']:g}×SL; "
-                       f"авто только при разъедании и ленте x{config.TPS_X_STRONG:g}+")
-        e = r.get("erosion")
-        if e:
-            out.append(f"• Стакан: WALL_EROSION ${usd(e['usd'])} на {fp(e['price'])} → +{r['parts']['erosion']} б.")
-        elif r.get("spoof"):
-            out.append("• Стакан: плотность снята без сделок (SPOOFING) — проигнорирована, +0 б.")
-        else:
-            out.append("• Стакан: разъедания плотностей нет, +0 б.")
-        out.append(f"• Лента: x{r['tps_x']:.1f} к средней частоте сделок → +{r['parts']['tps']}/{config.TPS_MAX_PTS} б.")
-        if r["raw_score"] > 100:
-            out.append(f"• Сумма баллов {r['raw_score']} ограничена до 100")
-        return "\n".join(out)
+        return (f"Фаза {r['phase']}; ADX {r['adx']:.1f}, скоринг {r['score']}/100. "
+                "После отката необходима свежая подтвержденная реакция; три цели рассчитываются по фактическому входу.")
 
     def decision_skip(self, why, r=None):
         txt = f"⏸ <b>РЕШЕНИЕ БОТА: ВХОД ПРОПУЩЕН (ожидание решения)</b>\nПричина: {esc(str(why).rstrip('.'))}."
         return txt + ("\n" + self.influence(r) if r else "")
 
-    def decision_ok(self, r, auto, market):
-        act = "ВХОД РЫНКОМ (цена уже в зоне отката)" if market else "ВЫСТАВЛЕНА ЛИМИТКА НА ОТКАТ"
-        if not auto:
-            head = (f"👤 <b>РЕШЕНИЕ ТРЕЙДЕРА: {act}</b>\n"
-                    f"Скоринг {r['score']}/100 (порог авто-входа {r['min_score']}).")
-        else:
-            book = "чистый стакан" if r["wall_ratio"] < 3 else f"стакан без блокирующих плит (x{r['wall_ratio']:.1f})"
-            head = (f"🤖 <b>РЕШЕНИЕ БОТА: {act}</b>\n"
-                    f"Причина: скоринг {r['score']}/100 ≥ порога {r['min_score']}, тренд подтверждён по EMA50/200, "
-                    f"{book}, перекос дельты {r['delta'] * 100:.0f}%.")
-        return head + "\n" + self.influence(r)
+    def decision_ok(self,r,auto,market=False):
+        return "Наблюдение: после отката 40% необходимы свежие направленные принты и возврат зоны. Только ограниченный IOC."
 
     @staticmethod
     def sl_basis(r):
@@ -740,324 +749,105 @@ class Bot:
             return f"максимум коридора {config.MAX_SL_PCT:g}%"
         return f"ATR×{config.ATR_MULT:g}" if r["vol_sl"] >= r["struct_sl"] else f"структура +{config.STRUCT_BUFFER_PCT:g}%"
 
-    def format_card(self, r):
-        """Блоки 0–3 + блок «Фаза рынка и лента» (статичные). «Решение бота» и журнал дописывает Card.render()."""
-        up = r["side"] == "LONG"
-        d = 1 if up else -1
-        p = r["parts"]
-        utc = datetime.now(timezone.utc)
-        msk = utc.astimezone(MSK)
-        notional = config.MARGIN_USDT * config.LEVERAGE
-        fee = config.FEE_MAKER_PCT + config.FEE_TAKER_PCT
-        profit = notional * (r["tp_pct"] - fee) / 100
-        risk = notional * (r["sl_pct"] + fee) / 100
-        be_trig = r["limit"] * (1 + d * r["sl_pct"] * r["be_x"] / 100)
-        be_sl = r["limit"] * (1 + d * config.BE_OFFSET_PCT / 100)
-        lvl = "4H High" if up else "4H Low"
-        if r["reserve_broken"]:
-            reserve = f"{lvl} {fp(r['reserve_level'])} уже пробит ✅"
-        else:
-            reserve = (f"{r['reserve_dist']:.2f}% до {lvl} ({fp(r['reserve_level'])}) "
-                       f"{'✅' if r['reserve_dist'] >= 1.5 else '⚠️'}")
-        w = r["wall_ratio"]
-        book = "чисто (стенки не обнаружены)" if w < 3 else f"встречная плита x{w:.1f} (ниже порога x{config.WALL_X:g}) ⚠️"
-        trend = "Цена &gt; EMA50 &gt; EMA200 (восходящий)" if up else "Цена &lt; EMA50 &lt; EMA200 (нисходящий)"
-        phase = (f"📈 <b>ТРЕНД</b> (ADX: {r['adx']:.0f})" if r["phase"] == "TREND"
-                 else f"↔️ <b>ФЛЭТ</b> (ADX: {r['adx']:.0f} — режим повышенного фильтра)")
-        e = r.get("erosion")
-        if e:
-            ob = f"Разъедание плотности ${usd(e['usd'])} на {fp(e['price'])} 🔥"
-        elif r.get("spoof"):
-            ob = "плотность снята без сделок (спуфинг, проигнорировано)"
-        else:
-            ob = "чисто"
-        tps = r["tps"]
-        return "\n".join([
-            f"⚡️ <b>СИГНАЛ: #{r['symbol']} — {r['side']} {'🟢' if up else '🔴'}</b>",
-            f"🕒 {utc:%d.%m %H:%M:%S} UTC | {msk:%H:%M:%S} Минск (UTC+{config.LOCAL_TZ_HOURS})",
-            "",
-            "<b>1️⃣ Метрики аномалии</b>",
-            f"• Импульс: <b>{r['move']:+.2f}%</b> за {config.WINDOW_SEC} сек (<code>{fp(r['start'])}</code> → <code>{fp(r['peak'])}</code>)",
-            f"• Объём за {config.WINDOW_SEC}с: <b>${r['vol4']:,.0f}</b> (<b>x{r['ratio']:.1f}</b> от 5-минутной нормы)",
-            f"• Агрессия ленты (дельта): <b>{r['delta'] * 100:.0f}%</b> {'покупок' if up else 'продаж'}",
-            f"• Фон BTC (2м): {r.get('btc2', 0.0):+.2f}% | Чистая альфа монеты: <b>{r['alpha']:+.2f}%</b>",
-            "",
-            f"<b>2️⃣ Контекст и скоринг</b> — 🏆 <b>{r['score']}/100 баллов</b>"
-            + (f" (сумма {r['raw_score']})" if r["raw_score"] > 100 else ""),
-            f"• Объём {p['vol']}/25 · Дельта {p['delta']}/25 · Альфа {p['alpha']}/20 · Уровни {p['reserve']}/15 · Стакан {p['clean']}/15",
-            f"• Лента {p['tps']}/{config.TPS_MAX_PTS} · Разъедание плотности +{p['erosion']}",
-            f"• Тренд: {trend} | 15м: {r['ch15']:+.1f}%",
-            f"• Изменение за 24ч: {r['ch24']:+.1f}% | Фандинг: {r['funding'] * 100:+.4f}%",
-            f"• Запас хода: {reserve}",
-            f"• Стакан: {book} | откат от пика: {r['retrace_pct']:.0f}% (макс. {config.MAX_RETRACE_FROM_PEAK * 100:.0f}%)",
-            "",
-            "<b>🧭 Фаза рынка, стакан и лента</b>",
-            f"• Фаза: {phase}",
-            f"• Скорость ленты: {tps:.0f} принта/сек (x{r['tps_x']:.1f}) | Спред: {r['spread_pct']:.2f}% | Стакан: {ob}"
-            if tps >= 10 else
-            f"• Скорость ленты: {tps:.1f} принта/сек (x{r['tps_x']:.1f}) | Спред: {r['spread_pct']:.2f}% | Стакан: {ob}",
-            f"• Ликвидность 5 уровней: ${r['liq5']:,.0f} (требуется ≥ x{config.LIQ_MULT:g} позиции)",
-            "",
-            "<b>3️⃣ Торговый план</b>",
-            f"• Пик импульса: <code>{fp(r['peak'])}</code>",
-            f"• 🎯 <b>Лимитка входа (откат {int(config.PULLBACK_RETRACE_PCT * 100)}%):</b> <code>{fp(r['limit'])}</code> "
-            f"(маржа ${config.MARGIN_USDT:g}, позиция ${notional:g}, плечо {config.LEVERAGE}x)",
-            f"• ✅ <b>Take-Profit (+{r['tp_pct']:.2f}% = {r['tp_ratio']:g}×SL):</b> <code>{fp(r['tp_price'])}</code> (≈ +${profit:.2f} с комиссиями)",
-            f"• 🛑 <b>Stop-Loss (-{r['sl_pct']:.2f}%):</b> <code>{fp(r['sl_price'])}</code> (≈ -${risk:.2f}; {self.sl_basis(r)})",
-            f"• 🛡 Безубыток: при цене <code>{fp(be_trig)}</code> (+{r['sl_pct'] * r['be_x']:.2f}% = {r['be_x']:g}×SL) "
-            f"стоп → <code>{fp(be_sl)}</code> (+{config.BE_OFFSET_PCT:.2f}%)",
-        ])
+    def format_card(self,r):
+        return (f"<b>{esc(r['symbol'])} {r['side']} — DEMO кандидат</b>\n"
+                f"Импульс {r['move']:.2f}% / 4с, объём x{r['ratio']:.1f}, дельта {r['delta']*100:.0f}%. "
+                f"Скоринг {r['score']}/100, {r['phase']}.\n"
+                f"Зона отката 40% {fp(r['limit'])}; структурный SL {fp(r['sl_price'])}. "
+                "Только после подтверждения продолжения; это не исполненная сделка. "
+                "3 части с учетом комиссий; BE только после фактического полного TP1.")
 
     # ---------- Уровень 3: вход (лимит на откат или рынок, если цена уже в зоне отката) ----------
-    async def place_entry(self, res, auto, card=None, market_zone=False):
-        sym, side = res["symbol"], res["side"]
-        a = self.acct()
-        if a["kill"]:
-            return False, "Активен Kill-Switch (/unlock или Сброс)"
-        if sym in self.positions or sym in self.pending:
-            return False, "по монете уже есть сделка или ордер"
-        busy = len(self.positions) + len(self.pending)
-        if busy >= config.MAX_OPEN_TRADES:
-            return False, f"Достигнут лимит активных позиций ({busy}/{config.MAX_OPEN_TRADES})"
-        inst = self.api.instruments.get(sym)
-        if not inst:
-            return False, "нет данных инструмента"
-        bk = self.books.get(sym)
-        if bk is not None and bk.fresh(time.time()):   # перед входом ещё раз: спред и ликвидность в живом стакане
-            ok_ob, why_ob, _, _ = exec_check(bk.lists(10), config.MARGIN_USDT * config.LEVERAGE)
-            if not ok_ob:
-                return False, f"стакан: {why_ob}"
-        fl = self.flows.get(sym)
-        now = fl.last if fl and fl.last else res["price_now"]
-        use_market = False
-        if market_zone:
-            in_zone = now <= res["limit"] if side == "LONG" else now >= res["limit"]
-            if in_zone:
-                if (side == "LONG" and now <= res["sl_price"]) or (side == "SHORT" and now >= res["sl_price"]):
-                    return False, "цена уже за уровнем Stop-Loss"
-                use_market = True
-        ref = now if use_market else res["limit"]
-        qty = self.api.round_qty(sym, Decimal(str(config.MARGIN_USDT * config.LEVERAGE)) / Decimal(str(ref)))
-        if qty < inst["min_qty"] or qty * Decimal(str(ref)) < inst["min_notional"]:
-            return False, f"объём {qty} меньше минимума биржи"
-        try:
-            await self.api.setup_symbol(sym, config.LEVERAGE)
-            link = f"eve{int(time.time() * 1000)}"
-            if use_market:
-                r = await self.api.place_market(sym, side, qty, res["sl_price"], res["tp_price"], link)
-            else:
-                r = await self.api.place_limit(sym, side, qty, res["limit"], res["sl_price"], res["tp_price"], link)
-        except BybitError as e:
-            return False, f"Bybit: {e.msg} ({e.code})"
-        p = Pending(res, r["orderId"], float(qty), auto, res["price"])
-        p.card, p.market = card, use_market
-        self.pending[sym] = p
-        self.set_phase(sym, "pending")
-        p.task = self.spawn(self.monitor_pending(p))
-        if use_market:
-            line = ("⚡", f"Цена {fp(now)} уже в зоне отката — вход рынком, SL/TP выставлены")
-        else:
-            line = ("⏳", f"Лимитка выставлена @ {fp(res['limit'])}, ждем откат ({config.ORDER_TTL}с)...")
-        await self.card_update(card, *line, markup=self.skip_markup(card.sid) if card else UNSET,
-                               decision=self.decision_ok(res, auto, use_market))
-        return True, ""
+    async def shadow_loop(self):
+        while not self.stopping:
+            self.shadow.sweep(time.time())
+            await asyncio.sleep(.5)
 
-    async def refresh_order(self, p):
-        o = await self.api.get_order(p.symbol, p.order_id)
-        if o:
-            p.status = o.get("orderStatus", p.status)
-            p.cum_qty = float(o.get("cumExecQty") or 0)
-            p.avg_price = float(o.get("avgPrice") or 0) or p.avg_price
-
-    async def monitor_pending(self, p):
-        sym, reason = p.symbol, ""
+    async def shadow_watch(self,res):
+        sym,side=res["symbol"],res["side"]
+        if sym in self.pending or sym in self.shadow.active:return
+        p=Pending(res,None,0,False,res["price"])
+        p.flow_epoch=res["flow_epoch"]
+        p.watch=PullbackConfirmation(side,res["start"],res["peak"],res["event_ts"],ttl=config.ORDER_TTL)
+        self.pending[sym]=p;self.set_phase(sym,"pending")
+        admitted=False
         try:
-            deadline, tick = time.time() + config.ORDER_TTL, 0
-            while time.time() < deadline:
-                await asyncio.sleep(1)
-                tick += 1
-                if p.cancel_requested:
-                    reason = p.cancel_reason or "отмена вручную"
+            while time.time()<=p.watch.deadline and not self.stopping:
+                quote=self.execution._quote(p,shadow=True)
+                if quote:
+                    limit,plan=quote
+                    meta={k:res.get(k) for k in ("phase","score","adx","delta","ratio","move","alpha","tps_x","spread_pct","liq5","event_ts")}
+                    meta["signed_aggression"]=(2*res["delta"]-1)*(1 if side=="LONG" else -1)
+                    meta["confirmation_ts"]=time.time()
+                    bk=self.books[sym].lists(10)
+                    meta["entry_quote"]=bk["a" if side=="LONG" else "b"][0][0]
+                    admitted=self.shadow.start(sym,side,limit,plan,time.time(),meta)
                     break
-                if self.btc_against(p.side):
-                    reason = "разворот BTC против сделки"
-                    break
-                if p.status == "Filled":
-                    break
-                if p.status in DEAD:
-                    reason = "ордер снят биржей"
-                    break
-                if tick % 2 == 0:
-                    try:
-                        await self.refresh_order(p)
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("refresh_order: %s", e)
-                    if p.status == "Filled":
-                        break
-            else:
-                reason = f"цена ушла без отката (таймаут {config.ORDER_TTL}с)"
-            if p.status != "Filled":
-                try:
-                    await self.api.cancel_order(sym, p.order_id)
-                except BybitError as e:
-                    log.info("cancel %s: %s", sym, e)
-                await asyncio.sleep(0.4)
-                try:
-                    await self.refresh_order(p)
-                except Exception:  # noqa: BLE001
-                    pass
-            if p.cum_qty > 0:
-                await self.on_entry_filled(p, partial=(p.status != "Filled"))
-            else:
-                self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
-                if reason == "SKIP":
-                    await self.card_update(p.card, "⏭", "ПРОПУЩЕНО ПОЛЬЗОВАТЕЛЕМ (лимитка снята, "
-                                           f"пауза по монете {config.CANCEL_COOLDOWN_SEC // 60} мин)", done=True)
-                else:
-                    await self.card_update(p.card, "⚪️", f"ОРДЕР ОТМЕНЕН: {reason or 'не исполнен'}", done=True)
-        except Exception:  # noqa: BLE001
-            log.exception("monitor_pending %s", sym)
+                await asyncio.sleep(.1)
         finally:
-            self.pending.pop(sym, None)
-            if sym not in self.positions and self.st(sym)["phase"] == "pending":  # страховка от зависшей блокировки
-                self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
-                if p.card and not p.card.done:
-                    await self.card_update(p.card, "⚠️", "ОРДЕР СНЯТ: внутренняя ошибка мониторинга", done=True)
+            self.pending.pop(sym,None)
+            self.st(sym).update(phase="idle",until=time.time()+(config.TRADE_COOLDOWN_SEC if admitted else config.CANCEL_COOLDOWN_SEC))
+            if not admitted:self.shadow.event("reject",ts=time.time(),symbol=sym,side=side,stage="confirmation",reason="no_safe_quote_or_capacity")
 
-    async def on_entry_filled(self, p, partial):
-        r = p.res
-        entry = p.avg_price or r["limit"]
-        self.positions[p.symbol] = {
-            "symbol": p.symbol, "side": p.side, "entry": entry, "qty": p.cum_qty,
-            "sl_pct": r["sl_pct"], "tp_pct": r["tp_pct"], "sl_price": r["sl_price"], "tp_price": r["tp_price"],
-            "be_done": False, "be_tries": 0, "be_x": r.get("be_x", config.BE_TRIGGER_X), "ctx": signal_ctx(r, p), "opened": time.time(), "auto": p.auto, "manual_close": False,
-        }
-        self.set_phase(p.symbol, "open")
-        self.save_state()
-        sgn = 1 if p.side == "LONG" else -1
-        better = (p.sig_price - entry) / p.sig_price * 100 * sgn
-        await self.card_update(
-            p.card, "🟢",
-            f"ВХОД ИСПОЛНЕН по {fp(entry)}! Сделка в работе. Qty {p.cum_qty:g}"
-            f"{' (частично, остаток отменён)' if partial else ''}; на {abs(better):.2f}% "
-            f"{'выгоднее' if better >= 0 else 'хуже'} цены сигнала.",
-            markup=self.exit_markup(p.symbol))
+    async def place_entry(self,res,auto,card=None,market_zone=False):
+        if self.shadow:return False,"SHADOW: реальные ордера запрещены"
+        sym,side=res["symbol"],res["side"]
+        if (self.stopping or not self.execution.ready or self.acct()["kill"] or (auto and not self.state["auto"])
+                or sym in self.positions or sym in self.pending or len(self.positions)+len(self.pending)>=config.MAX_OPEN_TRADES):
+            return False,"защита счёта, пауза или лимит"
+        f=self.flows.get(sym);bk=self.books.get(sym)
+        born=res.get("event_ts",0)
+        if (not f or not f.d4 or f.since!=res.get("flow_epoch") or f.d4[0][0]>born
+                or time.time()-born>4 or not bk or not bk.fresh(time.time())):
+            return False,"устаревший сигнал/стакан"
+        if not res["gate_ok"] or res["score"]<res["min_score"]:
+            return False,"фильтры не подтверждают вход"
+        p=Pending(res,None,0,auto,res["price"])
+        p.card=card;p.flow_epoch=f.since
+        p.watch=PullbackConfirmation(side,res["start"],res["peak"],born,ttl=config.ORDER_TTL)
+        p.res["ctx"]=signal_ctx(res,p)
+        self.pending[sym]=p;self.set_phase(sym,"pending")
+        if card:card.decision=self.decision_ok(res,auto)
+        p.task=self.spawn(self.monitor_pending(p))
+        return True,"Ожидаем фактический откат и подтверждение продолжения; ордер еще не выставлен"
 
-    # ---------- сопровождение позиций ----------
-    async def position_loop(self):
-        while True:
-            await asyncio.sleep(1)
-            try:
-                for sym, pos in list(self.positions.items()):
-                    if pos.get("be_done"):
-                        continue
-                    fl = self.flows.get(sym)
-                    if not fl or not fl.last:
-                        continue
-                    d = 1 if pos["side"] == "LONG" else -1
-                    pnl = (fl.last - pos["entry"]) / pos["entry"] * 100 * d
-                    if pnl >= pos["sl_pct"] * pos.get("be_x", config.BE_TRIGGER_X):
-                        await self.move_breakeven(sym, pos)
-            except Exception:  # noqa: BLE001
-                log.exception("position_loop")
-
-    async def move_breakeven(self, sym, pos):
-        k = 1 + config.BE_OFFSET_PCT / 100 if pos["side"] == "LONG" else 1 - config.BE_OFFSET_PCT / 100
-        new_sl = pos["entry"] * k
+    async def monitor_pending(self,p):
+        sym=p.symbol
         try:
-            await self.api.set_stop_loss(sym, new_sl)
-        except BybitError as e:
-            pos["be_tries"] += 1
-            log.warning("BE %s: %s", sym, e)
-            if pos["be_tries"] >= 5:
-                pos["be_done"] = True
-                await self.tg.send(f"⚠️ <b>{sym}</b>: не удалось перенести SL в безубыток ({e.msg}). Проверьте позицию вручную.")
-            return
-        pos["be_done"], pos["sl_price"] = True, new_sl
-        self.save_state()
-        await self.notify(sym, "🛡", f"СТОП В БЕЗУБЫТКЕ ({fp(new_sl)}): профит ≥ +{pos['sl_pct']*pos.get('be_x', config.BE_TRIGGER_X):.2f}%, "
-                                     f"стоп на +{config.BE_OFFSET_PCT:.2f}% от входа.")
+            while time.time()<=p.watch.deadline and not self.stopping and not p.cancel_requested:
+                if p.auto and not self.state["auto"]:break
+                if self.acct()["kill"] or not self.public_up or self.btc_against(p.side):break
+                if not self.flows.get(sym) or self.flows[sym].since!=p.flow_epoch:break
+                status=p.watch.update(self.flows[sym].d4,time.time())
+                if status in ("invalid","expired"):break
+                if status=="confirmed" and await self.execution.submit_watch(p):
+                    self.wake.set()
+                    return
+                await asyncio.sleep(.2)
+        except Exception as e:
+            self.execution.ready=False
+            log.warning("EVA watch error %s %s",sym,type(e).__name__)
+        finally:
+            if sym not in self.execution.durable and sym not in self.positions:
+                self.pending.pop(sym,None);self.release_symbol(sym,config.CANCEL_COOLDOWN_SEC)
+                self.queue_notice(f"{sym}: подтвержденный вход не выполнен; нового ордера нет.")
 
     async def reconcile_loop(self):
-        while True:
-            await asyncio.sleep(15)
-            for sym, pos in list(self.positions.items()):
-                if time.time() - pos["opened"] < 5:
-                    continue
-                try:
-                    if not await self.api.positions(sym):
-                        await self.handle_close(sym)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("reconcile %s: %s", sym, e)
+        while not self.stopping:
+            await self.execution.reconcile()
+            try:await asyncio.wait_for(self.wake.wait(),config.PENDING_POLL_SEC if self.execution.durable else 1)
+            except asyncio.TimeoutError:pass
+            self.wake.clear()
+            await asyncio.sleep(.1)
 
-    async def handle_close(self, sym):
-        pos = self.positions.pop(sym, None)
-        if not pos:
-            return
-        self.save_state()
-        await asyncio.sleep(1.5)
-        pnl, exit_p, fees, best = None, None, None, []
-        for _ in range(6):   # позиция может закрыться несколькими частями — ждём, пока набежит весь объём
-            try:
-                rows = [r for r in await self.api.closed_pnl(sym, 10)
-                        if int(r.get("updatedTime", 0)) / 1000 >= pos["opened"] - 5]
-            except Exception as e:  # noqa: BLE001
-                log.warning("closed_pnl %s: %s", sym, e)
-                rows = []
-            if rows:
-                best = rows
-                if "closedSize" not in rows[0] or sum(float(r.get("closedSize") or 0) for r in rows) >= pos["qty"] * 0.98:
-                    break
-            await asyncio.sleep(1.5)
-        if best:
-            pnl, exit_p, fees, _ = parse_closed(best, pos["side"])
-        estimated = pnl is None
-        if estimated:
-            fl = self.flows.get(sym)
-            last = fl.last if fl else pos["entry"]
-            d = 1 if pos["side"] == "LONG" else -1
-            pnl = (last - pos["entry"]) / pos["entry"] * d * pos["qty"] * pos["entry"]
-            exit_p = last
-        reason = classify_close(pos, exit_p, pnl)
-        a = self.acct()
-        a["pnl"] += pnl
-        if pnl > 0:
-            a["stops"] = 0
-        elif reason in ("Stop-Loss", "закрыта в минус") and pnl < 0:
-            a["stops"] += 1
-        self.state["trades"].append({"ts": int(time.time()), "symbol": sym, "side": pos["side"], "pnl": pnl,
-                                     "reason": reason, "mode": self.mode, "entry": pos["entry"], "exit": exit_p, "fees": fees,
-                                     "opened": int(pos["opened"]), "qty": pos["qty"], "ctx": pos.get("ctx"),
-                                     "auto": pos.get("auto", False)})
-        self.state["trades"] = self.state["trades"][-500:]
-        self.save_state()
-        card = self.active.get(sym)
-        self.release_symbol(sym, config.TRADE_COOLDOWN_SEC)   # отработанный импульс — пауза по монете
-        text = (f"СДЕЛКА ЗАКРЫТА ({reason}) | Итоговый PnL: {money(pnl)} USDT{' (оценка без комиссий)' if estimated else ''}{f' (комиссии −{fees:.2f})' if fees else ''} "
-                f"{'✅' if pnl > 0 else '❌'} | день: {money(a['pnl'])} USDT | стопов подряд: {a['stops']}")
-        if card:
-            await self.card_update(card, "🏁", text, done=True)
-        else:
-            await self.tg.send(f"🏁 <b>{sym}</b>: {esc(text)}")
-        await self.check_kill()
+    async def handle_close(self,sym):
+        await self.execution.reconcile()
 
     async def check_kill(self):
-        a = self.acct()
-        if a["kill"]:
-            return
-        why = ""
-        if a["pnl"] <= -config.DAILY_LOSS_LIMIT:
-            why = f"дневной убыток {money(a['pnl'])} USDT ≥ {config.DAILY_LOSS_LIMIT:g}"
-        elif a["stops"] >= config.MAX_CONSECUTIVE_STOPS:
-            why = f"{a['stops']} стоп-лосса подряд"
-        if not why:
-            return
-        a["kill"], a["reason"] = True, why
-        for p in self.pending.values():
-            p.cancel_requested, p.cancel_reason = True, "Kill-Switch"
-        self.save_state()
-        await self.tg.send(f"🚨 <b>KILL-SWITCH</b>: {why}.\nНовые входы заблокированы, ожидающие лимитки снимаются. "
-                           f"Открытые позиции остаются под серверными SL/TP. Снять: кнопка «Сброс» или /unlock.")
+        # Global/account daily risk is checked authoritatively before any new IOC.
+        a=self.acct()
+        if a["pnl"]<=-config.DAILY_LOSS_LIMIT or a["stops"]>=config.MAX_CONSECUTIVE_STOPS:
+            a["kill"]=True;a["reason"]="лимит риска";self.state["auto"]=False;self.save_state()
 
     # ---------- Private WS ----------
     async def private_ws(self):
@@ -1073,8 +863,12 @@ class Bot:
                                               max_size=2 ** 22) as ws:
                     exp = int((time.time() + 10) * 1000)
                     sign = hmac.new(secret.encode(), f"GET/realtime{exp}".encode(), hashlib.sha256).hexdigest()
-                    await ws.send(json.dumps({"op": "auth", "args": [key, exp, sign]}))
-                    await ws.send(json.dumps({"op": "subscribe", "args": ["position", "execution", "order"]}))
+                    await ws.send(json.dumps({"op":"auth","args":[key,exp,sign]}))
+                    auth=json.loads(await asyncio.wait_for(ws.recv(),10))
+                    if not auth.get("success"):raise RuntimeError("private auth rejected")
+                    self.private_ok=True
+                    log.info("Private WS auth: True")
+                    await ws.send(json.dumps({"op":"subscribe","args":["position","execution","order"]}))
                     pinger = asyncio.create_task(self._pinger(ws))
                     async for raw in ws:
                         self.on_private(json.loads(raw))
@@ -1084,30 +878,18 @@ class Bot:
                 log.warning("Private WS: %s", e)
             finally:
                 self.private_ok = False
+                self.account_generation+=1
                 if pinger:
                     pinger.cancel()
             await asyncio.sleep(5)
 
-    def on_private(self, msg):
-        try:
-            if msg.get("op") == "auth":
-                self.private_ok = bool(msg.get("success"))
-                log.info("Private WS auth: %s", self.private_ok)
-                return
-            topic, data = msg.get("topic"), msg.get("data") or []
-            if topic == "position":
-                for d in data:
-                    if float(d.get("size") or 0) == 0 and d.get("symbol") in self.positions:
-                        self.spawn(self.handle_close(d["symbol"]))
-            elif topic == "order":
-                for d in data:
-                    p = self.pending.get(d.get("symbol"))
-                    if p and d.get("orderId") == p.order_id:
-                        p.status = d.get("orderStatus", p.status)
-                        p.cum_qty = float(d.get("cumExecQty") or 0)
-                        p.avg_price = float(d.get("avgPrice") or 0) or p.avg_price
-        except Exception:  # noqa: BLE001
-            log.exception("on_private")
+    def on_private(self,msg):
+        if msg.get("op")=="auth":
+            self.private_ok=bool(msg.get("success"))
+            log.info("Private WS auth: %s",self.private_ok)
+        if msg.get("topic") in ("order","position","execution"):
+            self.account_generation+=1
+            self.wake.set()
 
     # ---------- Telegram ----------
     async def tg_loop(self):
@@ -1207,53 +989,59 @@ class Bot:
         if not ok:
             await self.card_update(card, "⚠️", f"Вход не выставлен: {why}")
             return why[:150], True
-        return "Ордер отправлен", False
+        return "Наблюдаем подтверждение отката; ордера ещё нет", False
 
     async def cb_skip(self, sid):
         card = self.live_card(sid)
         if not card:
             return "Карточка уже неактуальна", True
         sym = card.symbol
-        if sym in self.pending:    # лимитку снимет monitor_pending и допишет в журнал, пауза 5 минут
+        if sym in self.execution.durable:
+            return "IOC уже сверяется; дубликаты и слепая отмена запрещены", True
+        if sym in self.pending:
             p = self.pending[sym]
             p.cancel_requested, p.cancel_reason = True, "SKIP"
-            return "Снимаю лимитку…", False
+            return "Наблюдение отменено", False
         if sym in self.positions:
             return "Позиция уже открыта — используйте «Выйти»", True
         self.release_symbol(sym, config.CANCEL_COOLDOWN_SEC)
         await self.card_update(card, "⏭", f"ПРОПУЩЕНО ПОЛЬЗОВАТЕЛЕМ (пауза по монете {config.CANCEL_COOLDOWN_SEC // 60} мин)", done=True)
         return "Пропущено", False
 
-    async def close_or_cancel(self, sym):
-        if sym in self.pending:
-            p = self.pending[sym]
-            p.cancel_requested, p.cancel_reason = True, "отмена вручную"
-            return f"⏳ {sym}: снимаю лимитный ордер…"
-        if sym in self.positions:
-            try:
-                ps = await self.api.positions(sym)
-                if not ps:
-                    await self.handle_close(sym)
-                    return f"{sym}: позиция уже закрыта."
-                self.positions[sym]["manual_close"] = True
-                await self.api.close_market(sym, ps[0]["side"], ps[0]["size"])
-                await self.card_update(self.active.get(sym), "🛑", "Закрытие по рынку отправлено (reduceOnly)…", markup=None)
-                return f"🛑 {sym}: закрываю по рынку…"
-            except BybitError as e:
-                return f"⚠️ {sym}: не удалось закрыть — {e.msg} ({e.code})"
-        return f"По {sym} нет активной сделки или ордера."
+    async def close_or_cancel(self,sym):
+        if self.shadow:return "SHADOW: ордера запрещены."
+        if sym in self.pending and sym not in self.execution.durable:
+            self.pending[sym].cancel_requested=True
+            return f"{sym}: наблюдение отменено."
+        if sym in self.execution.durable:
+            return f"{sym}: IOC сверяется; неизвестный ордер не отменяется повторно вслепую."
+        async with self.execution.lock:
+            await self.execution.reconcile_locked()
+            owner=self.positions.get(sym)
+            if not owner or not owner.get("link"):
+                return "Нет подтвержденной собственной позиции."
+            pos,orders,_=await self.execution.snapshot();p=pos.get(sym)
+            if not p or any(r.get("symbol")==sym and not self.execution._owner_order(r,sym,owner) for r in orders):
+                return "Закрытие заблокировано: неизвестная позиция/ордер."
+            fills,_,_,_,unknown=await self.execution._exit_fills(sym,owner)
+            i=self.api.instruments.get(sym)
+            if unknown or not i or not position_matches(p,sym,owner["side"],Decimal(owner["qty_exact"])-fills,owner["entry_exact"],i["tick"]):
+                return "Закрытие заблокировано: количество не подтверждено."
+            await self.execution.request_close(sym,owner,p,"manual_owned_close")
+            return "Запрошено reduce-only закрытие; исполнение проверяется."
 
     # ---------- команды ----------
     async def cmd_start(self):
         return "👋 Бот запущен. Меню — кнопки внизу. /status — текущее состояние."
 
     async def cmd_status(self):
+        if self.shadow:return f"SHADOW A/B/C — только публичные данные, без ордеров. Монет {len(self.symbols)}, public WS {self.public_up}/{self.shards}, эпизодов {len(self.shadow.active)}, журнал {self.shadow.journal.size} байт, запись {'BLOCK' if self.shadow.journal.failed else 'OK'}. Состояние биржевого счёта не проверялось."
         a = self.acct()
         lines = ["📊 <b>Статус</b>",
                  f"Режим: <b>{self.mode_label()}</b>",
                  f"Авто-торговля: <b>{'ВКЛ' if self.state['auto'] else 'ВЫКЛ'}</b> (скоринг ≥ {config.MIN_AUTO_SCORE} в тренде / ≥ {config.RANGE_MIN_AUTO_SCORE} во флэте, маржа {config.MARGIN_USDT:g} USDT, плечо x{config.LEVERAGE})",
                  f"Kill-Switch: <b>{'🚨 АКТИВЕН — ' + a['reason'] if a['kill'] else 'выкл'}</b>",
-                 f"Дневной PnL: <b>{money(a['pnl'])} USDT</b> (лимит -{config.DAILY_LOSS_LIMIT:g}) | стопов подряд: {a['stops']}/{config.MAX_CONSECUTIVE_STOPS}"]
+                 f"Дневной PnL новых подтвержденных сделок: <b>{money(a['pnl'])} USDT</b> (лимит -{config.DAILY_LOSS_LIMIT:g}) | стопов подряд: {a['stops']}/{config.MAX_CONSECUTIVE_STOPS}"]
         try:
             b = await self.api.balance()
             lines.append(f"Баланс USDT: кошелёк <b>{b['wallet']:.2f}</b> | доступно <b>{b['avail']:.2f}</b> | "
@@ -1263,7 +1051,8 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             lines.append(f"Баланс: недоступен ({str(e)[:60]})")
         lines.append(self.positions_text())
-        lines.append(f"Ожидающих лимиток: {len(self.pending)}")
+        lines.append(f"Наблюдений/IOC: {len(self.pending)}; сверка {'OK' if self.execution.ready else 'BLOCK'}")
+        if self.execution.blockers:lines.append("Причина: "+esc(", ".join(self.execution.blockers)))
         lines.append(f"Мониторинг: {len(self.symbols)} монет | public WS {self.public_up}/{self.shards} | private WS {'✅' if self.private_ok else '❌'}")
         if funding_quiet(time.time()):
             lines.append("⏸ Сейчас окно тишины на клиринг фандинга")
@@ -1278,14 +1067,22 @@ class Bot:
             last = fl.last if fl and fl.last else pos["entry"]
             d = 1 if pos["side"] == "LONG" else -1
             pct = (last - pos["entry"]) / pos["entry"] * 100 * d
-            out.append(f"• {pos['side']} {sym} {pos['qty']:g} @ {fp(pos['entry'])} | {pct:+.2f}% (≈ {money(pct/100*pos['qty']*pos['entry'])} USDT)"
-                       f"{' 🔒BE' if pos['be_done'] else ''}")
+            out.append(f"• {pos['side']} {sym} {pos['qty']:g} @ {fp(pos['entry'])} | {pct:+.2f}% (нереализ. оценка {money(pct/100*pos['qty']*pos['entry'])} USDT)"
+                       f"{' 🔒BE' if pos.get('be_done') and pos.get('link') else ''}{' [legacy — не сверено]' if not pos.get('link') else ''}")
         return "\n".join(out)
 
     async def cmd_stats(self):
-        tr = [t for t in self.state["trades"] if t.get("mode") == self.mode]
+        if self.shadow:
+            from eva_shadow_report import report
+            if not self.shadow.journal.path.exists():return "SHADOW: пока нет данных."
+            r=await asyncio.to_thread(report,self.shadow.journal.path)
+            lines=[f"SHADOW: {r['paired']} парных модельных исходов, цель 100–200+, пропущено {r['censored']}, незавершено {r['incomplete']}. Не биржевой PnL."]
+            for v,x in r["groups"].get("all",{}).items():lines.append(f"{v}: net {x['net']:+.4f}, exp {x['expectancy']}, PF {x['pf']}, DD {x['drawdown']}, fee {x['fees']}")
+            return "\n".join(lines)
+        legacy=[t for t in self.state["trades"] if t.get("mode")==self.mode and not t.get("verified")]
+        tr=[t for t in self.state["trades"] if t.get("mode")==self.mode and t.get("verified")]
         if not tr:
-            return f"📈 Пока нет закрытых сделок в режиме {self.mode_label()}."
+            return f"Новых подтвержденных сделок нет; сохранено прежних записей: {len(legacy)} (не сверены новой логикой)."
         wins = [t["pnl"] for t in tr if t["pnl"] > 0]
         losses = [t["pnl"] for t in tr if t["pnl"] <= 0]
         total = sum(t["pnl"] for t in tr)
@@ -1296,7 +1093,7 @@ class Bot:
             by[t["reason"]] = by.get(t["reason"], 0) + 1
         best, worst = max(tr, key=lambda t: t["pnl"]), min(tr, key=lambda t: t["pnl"])
         return "\n".join([
-            f"📈 <b>Статистика</b> ({self.mode_label()}, последние {len(tr)} сделок)",
+            f"📈 <b>Подтверждённые сделки</b> ({self.mode_label()}, {len(tr)}; legacy {len(legacy)} отдельно)",
             f"Винрейт: <b>{len(wins)/len(tr)*100:.0f}%</b> ({len(wins)} плюс / {len(losses)} минус/ноль)",
             f"Суммарный PnL: <b>{money(total)} USDT</b> | за 7 дней: {money(week)} | сегодня: {money(self.acct()['pnl'])}",
             f"Средняя сделка: {money(total/len(tr))} | Profit factor: {'∞' if pf == float('inf') else f'{pf:.2f}'}",
@@ -1315,37 +1112,18 @@ class Bot:
             lines.append("\nПоследние закрытые:")
             for t in tr:
                 dt = datetime.fromtimestamp(t["ts"], timezone.utc).strftime("%d.%m %H:%M")
-                lines.append(f"{'✅' if t['pnl'] > 0 else '❌'} {t['symbol']} {t['side']} {money(t['pnl'])} USDT — {t['reason']} ({dt} UTC)")
+                lines.append(f"{'✅' if t['pnl'] > 0 else '❌'} {t['symbol']} {t['side']} {money(t['pnl'])} USDT — {t['reason']} ({dt} UTC){' [legacy — не сверено]' if not t.get('verified') else ''}")
         rows = [[{"text": f"🛑 {s}", "callback_data": f"x:{s}"}] for s in list(self.positions) + list(self.pending)]
         return "\n".join(lines), ({"inline_keyboard": rows} if rows else None)
 
     async def cmd_backtest(self):
-        if self.bt_running:
-            return "⏳ Бэктест уже выполняется."
-        self.bt_running = True
-        self.spawn(self._backtest_task())
-        return (f"⏳ Бэктест запущен: топ-{config.BACKTEST_SYMBOLS} монет, ~{config.BACKTEST_PAGES*1000/60:.0f} ч минутных свечей. "
-                f"Результат придёт через 1–2 минуты.")
-
-    async def _backtest_task(self):
-        try:
-            r = await backtest.run_backtest(self.api, self.symbols)
-            pf = "∞" if r["pf"] == float("inf") else f"{r['pf']:.2f}"
-            k = r["kinds"]
-            await self.tg.send("\n".join([
-                "🧪 <b>Бэктест (приближённый)</b>",
-                f"Монет: {r['symbols']} | период ≈ {r['hours']:.0f} ч | сделок: <b>{r['trades']}</b>",
-                f"Винрейт: <b>{r['winrate']:.0f}%</b> | PnL: <b>{money(r['total'])} USDT</b> | в среднем {money(r['avg'])} | PF {pf}",
-                f"TP: {k['tp']} · SL: {k['sl']} · безубыток: {k['be']} · по времени: {k['time']}",
-                "<i>Минутные свечи вместо тиков, без стакана/фандинга/24ч-фильтра, комиссии учтены (0.02% + 0.055%). "
-                "Выборка короткая — это ориентир, а не прогноз.</i>"]))
-        except Exception as e:  # noqa: BLE001
-            log.exception("backtest")
-            await self.tg.send(f"⚠️ Бэктест не удался: {str(e)[:150]}")
-        finally:
-            self.bt_running = False
+        if self.shadow:return await self.cmd_stats()
+        return "Старый минутный бэктест не воспроизводит 4с ленту, откат и исполнение. Используйте отдельный частичный replay V2; прибыльность не подтверждена."
 
     async def cmd_auto_on(self):
+        if self.shadow:return "SHADOW: A/B/C активен, торговые ордера запрещены."
+        if not self.execution.ready or self.acct()["kill"]:
+            return "Входы заблокированы до подтвержденной сверки и отсутствия лимита риска."
         if not self.api.key:
             return f"❌ Нет API-ключей для режима {self.mode_label()} — авто-торговля не включена."
         self.state["auto"] = True
@@ -1355,63 +1133,24 @@ class Bot:
                 f"маржа {config.MARGIN_USDT:g} USDT, плечо x{config.LEVERAGE}.{warn}")
 
     async def cmd_auto_off(self):
+        if self.shadow:return "SHADOW: биржевая торговля уже запрещена."
         self.state["auto"] = False
         self.save_state()
         return "🤖 Авто-торговля <b>ВЫКЛ</b>. Сигналы приходят карточками с кнопкой «ВОЙТИ»."
 
     async def cmd_live_on(self):
-        if self.mode == "MAINNET":
-            return "Уже включён LIVE (MAINNET)."
-        if not config.creds_for("MAINNET")[0]:
-            return "❌ Не заданы live-ключи: добавьте BYBIT_LIVE_API_KEY и BYBIT_LIVE_API_SECRET в переменные Railway."
-        if self.positions or self.pending:
-            return "❌ Сначала закройте позиции и снимите ордера."
-        return ("⚠️ <b>Включить LIVE trading?</b>\nБот начнёт работать с реальным счётом Bybit (MAINNET). "
-                "Авто-торговля при переключении выключается — включите её отдельно.",
-                {"inline_keyboard": [[{"text": "✅ Да, включить LIVE", "callback_data": "live_yes"}],
-                                     [{"text": "Отмена", "callback_data": "live_no"}]]})
+        return "EVA работает только на DEMO; LIVE отключён."
 
     async def cmd_live_off(self):
-        if self.mode == "DEMO":
-            return "Уже режим DEMO."
-        if self.positions or self.pending:
-            return "❌ Сначала закройте позиции и снимите ордера."
-        return await self.switch_mode("DEMO")
+        return "Только DEMO."
 
-    async def switch_mode(self, mode):
-        if mode == self.mode:
-            return "Режим не изменился."
-        if self.positions or self.pending:
-            return "❌ Есть открытые позиции или ордера — переключение отменено."
-        self.mode = mode
-        self.api.set_mode(mode)
-        self.state["auto"] = False
-        self.save_state()
-        await self.api.ensure_margin_mode()
-        if self.private_task:
-            self.private_task.cancel()
-        self.private_ok = False
-        self.private_task = self.spawn(self.private_ws())
-        return (f"🔁 Режим: <b>{self.mode_label()}</b>. Авто-торговля выключена — включите кнопкой «Подключить авто-торговлю».\n"
-                f"Режим сбросится к USE_DEMO из переменных окружения после перезапуска.")
+    async def switch_mode(self,mode):
+        return "Переключение LIVE отключено."
 
     async def cmd_exited(self):
-        """«Я вышел» — позиция закрыта вручную на бирже: синхронизируем бота с реальностью (ничего не торгуя)."""
-        lines = []
-        for sym, p in list(self.pending.items()):
-            p.cancel_requested, p.cancel_reason = True, "пользователь вышел вручную"
-            lines.append(f"⏳ {sym}: снимаю ожидающую лимитку")
-        for sym in list(self.positions):
-            try:
-                if await self.api.positions(sym):
-                    lines.append(f"⚠️ {sym}: на бирже позиция ещё открыта — закройте её кнопкой «🛑 СНЯТЬ / ЗАКРЫТЬ» из «Мои сделки»")
-                else:
-                    self.positions[sym]["manual_close"] = True
-                    await self.handle_close(sym)
-                    lines.append(f"✅ {sym}: учтена как закрытая вручную")
-            except Exception as e:  # noqa: BLE001
-                lines.append(f"⚠️ {sym}: не удалось проверить ({str(e)[:60]})")
-        return "\n".join(lines) if lines else "Нет отслеживаемых сделок — синхронизировать нечего."
+        if self.shadow:return "SHADOW: биржевой счёт не сверяется."
+        await self.execution.reconcile()
+        return "Сверка выполнена; неизвестные позиции/ордера не присваиваются и не отменяются."
 
     async def cmd_export(self):
         """Выгрузка журнала: CSV для Excel + полный state.json (без API-ключей)."""
@@ -1421,28 +1160,25 @@ class Bot:
         with_ctx = sum(1 for t in tr if t.get("ctx"))
         await self.tg.send_document(trades_csv(tr), f"trades_{utc_day()}.csv",
                                     f"Сделок: {len(tr)} (с контекстом сигнала: {with_ctx}). Разделитель «;», десятичная запятая. "
-                                    f"Хранится последние 500 сделок.")
+                                    f"Старая история сохранена; полe verified отличает новые сверенные сделки.")
         await self.tg.send_document(json.dumps(self.state, ensure_ascii=False, indent=1).encode("utf-8"),
                                     "state.json", "Полное состояние бота (ключей API в нём нет)")
         return None
 
     async def cmd_reset(self):
-        a = self.acct()
-        a.update({"pnl": 0.0, "stops": 0, "kill": False, "reason": ""})
-        self.save_state()
-        return "♻️ Сброс выполнен: дневной PnL = 0.00, стопов подряд = 0, Kill-Switch снят."
+        return "Подтвержденный дневной PnL и лимиты риска не сбрасываются вручную; журнал сохранен."
 
     async def cmd_unlock(self):
-        a = self.acct()
-        a.update({"kill": False, "reason": "", "stops": 0})
-        self.save_state()
-        return "🔓 Kill-Switch снят (счётчик стопов обнулён, дневной PnL сохранён)."
-
+        if self.acct()["kill"]:return "Лимит риска действует до следующего UTC дня."
+        return "Лимит риска не активен."
 
 async def main():
+    verify_volume()
+    if os.getenv("RAILWAY_SERVICE_ID") and os.path.realpath(config.STATE_FILE)!="/data/state.json":raise RuntimeError("EVA state path mismatch")
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    if not config.TG_TOKEN:
+    log.info("EVA Demo config margin=%s leverage=%s max=%s day=%s risk=%s legacy aliases ignored=%s",config.MARGIN_USDT,config.LEVERAGE,config.MAX_OPEN_TRADES,config.DAILY_LOSS_LIMIT,config.RISK_BUDGET_USDT,config.LEGACY_IGNORED)
+    if not config.TG_TOKEN and not config.SHADOW_ONLY:
         log.error("Не задан TELEGRAM_BOT_TOKEN")
         sys.exit(1)
     await Bot().run()

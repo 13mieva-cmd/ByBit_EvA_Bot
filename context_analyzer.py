@@ -78,7 +78,7 @@ def calc_levels(side, start, peak, atr, tp_ratio=None):
     limit = peak - (peak - start) * config.PULLBACK_RETRACE_PCT
     vol_sl = atr * config.ATR_MULT
     struct_sl = abs(limit - start) / limit * 100 + config.STRUCT_BUFFER_PCT
-    sl = min(max(max(vol_sl, struct_sl), config.MIN_SL_PCT), config.MAX_SL_PCT)
+    sl = max(vol_sl, struct_sl)  # preserve structural/ATR requirement; reject excessive risk below
     tp = sl * (tp_ratio or config.TP_RATIO)
     if side == "LONG":
         sl_price, tp_price = limit * (1 - sl / 100), limit * (1 + tp / 100)
@@ -100,7 +100,7 @@ def analyze(sig, candles, book, tick=None):
     if len(candles) < 200:
         return None, f"мало истории ({len(candles)} свечей < 200) — новый листинг"
 
-    closes = [c["c"] for c in candles]
+    closes = [c["c"] for c in candles[:-1]]  # confirmed 1m candles only
     e50s, e200s = ema(closes, 50), ema(closes, 200)
     e50, e200, e50_prev = e50s[-1], e200s[-1], e50s[-11]
     if e50 is None or e200 is None or e50_prev is None:
@@ -175,6 +175,8 @@ def analyze(sig, candles, book, tick=None):
 
     atr = atr_pct(candles)
     lv = calc_levels(side, sig["start"], sig["peak"], atr, tp_ratio)
+    if not 0<lv["sl_pct"]<=config.MAX_SL_PCT:
+        return None, f"структурный/ATR стоп {lv['sl_pct']:.2f}% слишком широк — без clipping"
 
     res = dict(sig)
     res.update({
